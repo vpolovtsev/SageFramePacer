@@ -64,12 +64,9 @@ static class Program
     static void PatchClock(IntPtr proc, ClockSites c, uint deltaMs)
     {
         Write(proc, c.Add + 2, BitConverter.GetBytes(deltaMs));
-        // A slow frame's elapsed time is included above. Don't count skipped
-        // draws a second time through the fixed-duration catch-up multiplier.
-        if (c.Cnc3)
-            Write(proc, c.CatchUp, new byte[] { 0x33, 0xC0, 0x90, 0x90, 0x90 });
-        else
-            Write(proc, c.CatchUp, new byte[] { 0x33, 0xC9, 0x90, 0x90, 0x90, 0x90 });
+        // The second path is also the ordinary single-player clock. Its
+        // client frame difference is zero while paused and one on a draw.
+        Write(proc, c.CatchUp + (c.Cnc3 ? 1u : 2u), BitConverter.GetBytes(deltaMs));
     }
     static bool pfxShaderGame;   // the particle removal was found: ra3 / uprising / tw / kw
 
@@ -1045,7 +1042,7 @@ static class Program
     }
 
     // each 15hz tick is 6 phases
-    class SchedSite { public uint Advance, Exit, TimeFn; public byte Phase, Interp; public uint Dispatch; public uint PreGlobal, PreFn; public byte PreOff; public int Tick = 200; public uint FfGlobal, FfOff; }   // Tick: logic tick in 1/3 ms (200 = 15 hz, 600 = 5 hz)
+    class SchedSite { public uint Advance, Exit, TimeFn; public byte Phase, Interp; public uint Dispatch; public int Tick = 200; public uint FfGlobal, FfOff; }   // Tick: logic tick in 1/3 ms (200 = 15 hz, 600 = 5 hz)
 
     const string SchedPatternA = "8B 0D ?? ?? ?? ?? BB 01 00 00 00 88 99 C4 00 00 00 8B 4E 58 83 F9 06 75 1A 80 7E 64 00 74 14 A1 ?? ?? ?? ?? 33 D2 F7 35";
     const string SchedPatternB = "8B 16 50 8B 82 90 00 00 00 8B CE FF D0 8B 0D ?? ?? ?? ?? 8B 11 8B 82 A0 00 00 00 5F 5E 5B 83 C4 04";
@@ -1141,7 +1138,6 @@ static class Program
         a.Rel(0xE8, timing.FrameCallback); a.E(0xA3); a.D(now3);   // current time in thirds of a millisecond
         // replay fast forward
         if (site.FfGlobal != 0) { a.E(0xA1); a.D(site.FfGlobal); a.E(0x85, 0xC0); a.J(0x74, "noff"); a.E(0x80, 0xB8); a.D(site.FfOff); a.E(0x00); a.J(0x75, "pass"); a.L("noff"); }
-        a.E(0x8B, 0x4E, ph);  // the managed call may have clobbered ecx
         a.E(0xA1); a.D(now3);
         a.E(0x83, 0x3D); a.D(t0); a.E(0x00); a.J(0x75, "have");     // first run
         a.E(0xA3); a.D(t0);
@@ -1181,11 +1177,6 @@ static class Program
         a.E(0x8D, 0x51, 0x01, 0x3B, 0xD0); a.J(0x73, "pass");
         a.E(0x89, 0x56, ph, 0x50);                                   // [phase]=n / push eax
         a.E(0x8B, 0x04, 0x95); a.D(phaseInterp - 4); a.E(0x89, 0x46, site.Interp);   // [interp] = n/6 like stock (eax popped after)
-        if (site.PreFn != 0)
-        {
-            a.E(0x8B, 0x0D); a.D(site.PreGlobal); a.E(0x8B, 0x49, site.PreOff, 0x6B, 0xC9, 0x0A, 0x8D, 0x4C, 0x11, 0xFF);   // ecx = [[g]+off]*10 + n - 1
-            a.E(0x52, 0x51); a.Rel(0xE8, site.PreFn); a.E(0x83, 0xC4, 0x04, 0x5A);   // push n / push ecx / call / add esp,4 / pop n
-        }
         a.E(0x52, 0x8B, 0xCE, 0x8B, 0x16, 0xFF, 0x92); a.D(site.Dispatch);   // dispatch(n)
         a.E(0x58, 0x8B, 0x4E, ph); a.J(0xEB, "loop");
         a.L("idle");
