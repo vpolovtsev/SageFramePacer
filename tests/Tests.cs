@@ -3,6 +3,7 @@ using System;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Threading;
 using SageFramePacer;
 
 internal static class Tests
@@ -152,6 +153,19 @@ internal static class Tests
         Throws<IOException>(() => Installation.Replace(new[] { first, last }, payload), "expected staged rename failure");
         Check(File.ReadAllText(first) == "original" && Directory.GetFiles(root).Length == 1, "rollback incomplete");
         Directory.Delete(last);
+        File.SetAttributes(first, FileAttributes.ReadOnly);
+        try
+        {
+            Throws<IOException>(() => Installation.Replace(new[] { first, last }, null), "removed read-only file");
+            Check(File.ReadAllText(first) == "original", "read-only file moved");
+        }
+        finally { File.SetAttributes(first, FileAttributes.Normal); }
+        string held = Path.Combine(root, "temporary.old");
+        File.WriteAllText(held, "test backup");
+        using (var handle = File.Open(held, FileMode.Open, FileAccess.Read, FileShare.Read))
+        using (var timer = new Timer(_ => handle.Dispose(), null, 150, Timeout.Infinite))
+            Installation.DeleteBackup(held);
+        Check(!File.Exists(held), "temporary sharing violation left backup behind");
         Installation.Replace(new[] { first, last }, payload);
         Check(File.ReadAllBytes(first).Single() == 1 && File.ReadAllBytes(last).Single() == 2, "new files not committed");
         Throws<ArgumentException>(() => Manager.Run(new[] { "--game", "ra3", "--fps", "144", "--remove" },

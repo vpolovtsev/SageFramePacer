@@ -181,11 +181,31 @@ namespace SageFramePacer
             finally { if (File.Exists(next)) File.Delete(next); }
         }
 
+        // A recently unloaded image can be renamed before Windows releases
+        // its last mapping. Retry only the exact files from this transaction.
+        internal static void DeleteBackup(string path)
+        {
+            for (int attempt = 0; ; ++attempt)
+            {
+                try { File.Delete(path); return; }
+                catch (UnauthorizedAccessException) { if (attempt == 12) throw; }
+                catch (IOException error)
+                {
+                    int code = error.HResult & 0xffff;
+                    if ((code != 32 && code != 33) || attempt == 12) throw;
+                }
+                Thread.Sleep(Math.Min(200, 20 * (attempt + 1)));
+            }
+        }
+
         // Prepare everything before removing a single file. Disable the game's
         // adapter first, re-enable it last and put back the previous set on error.
         internal static void Replace(string[] paths, byte[][] payload)
         {
             string suffix = "." + Guid.NewGuid().ToString("N").Substring(0, 10);
+            foreach (string path in paths)
+                if (File.Exists(path) && (File.GetAttributes(path) & FileAttributes.ReadOnly) != 0)
+                    throw new IOException("A patch file is read-only. Check " + path);
             var saved = new List<string>();
             var added = new List<string>();
             var staged = new List<string>();
@@ -214,6 +234,14 @@ namespace SageFramePacer
                     File.Move(staged[i], paths[i]);
                     added.Add(paths[i]);
                 }
+                // The adapter is removed first and is the file most likely
+                // still to be mapped. Keep the whole set available for
+                // rollback until that first backup can actually be deleted.
+                if (saved.Count > 0)
+                {
+                    DeleteBackup(saved[0] + suffix + ".old");
+                    saved.RemoveAt(0);
+                }
             }
             catch
             {
@@ -226,7 +254,16 @@ namespace SageFramePacer
             {
                 foreach (string file in staged) if (File.Exists(file)) File.Delete(file);
             }
-            foreach (string path in saved) File.Delete(path + suffix + ".old");
+            string leftovers = "";
+            foreach (string path in saved)
+            {
+                string file = path + suffix + ".old";
+                try { DeleteBackup(file); }
+                catch (UnauthorizedAccessException) { leftovers += " " + file; }
+                catch (IOException) { leftovers += " " + file; }
+            }
+            if (leftovers != "")
+                throw new IOException("Change applied. Windows kept these backup files open." + leftovers);
         }
     }
 }
