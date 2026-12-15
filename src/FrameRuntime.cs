@@ -10,6 +10,9 @@ namespace SageFramePacer
     internal sealed class FrameRuntime
     {
         internal const int DeltaMs = 0x1A00, TickCount = 0x1A04, Step30 = 0x1A08;
+        internal const int ArtFrame = 0x1A0C, ArtCeil = 0x1A10, ArtChanged = 0x1A14, MeasuredRate = 0x1A18;
+        readonly DrawRate drawRate;
+        readonly ArtClock art = new ArtClock();
         readonly FrameSchedule schedule;
         readonly VisualClock clock = new VisualClock(Stopwatch.Frequency);
         readonly FrameFn callback;
@@ -18,7 +21,8 @@ namespace SageFramePacer
         readonly int cap;
         IntPtr data, gameClock;
         long sample;
-        int frames, lastTick, lastMs, visualMs;
+        int frames, lastTick, lastMs;
+        long visualMs;
         string metrics;
 
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
@@ -32,13 +36,14 @@ namespace SageFramePacer
         }
 
         public int WindowRate { get { return cap == 0 ? 2000 : cap; } }
-        public int Units { get { return cap == 0 ? 240 : Math.Max(cap, 31); } }
+        public int Units { get { return cap == 0 ? 240 : cap; } }
         public double Rotation = 1.0;
         public uint FrameCallback { get { return unchecked((uint)Marshal.GetFunctionPointerForDelegate(callback).ToInt32()); } }
 
         public FrameRuntime(int fps, string dir, bool stats)
         {
             cap = fps;
+            drawRate = new DrawRate(fps, Stopwatch.Frequency);
             schedule = new FrameSchedule(cap, Stopwatch.Frequency);
             callback = BeginFrame;
             if (stats)
@@ -54,6 +59,7 @@ namespace SageFramePacer
         {
             data = memory;
             gameClock = clientClock;
+            Marshal.WriteInt32(data, MeasuredRate, drawRate.Rate);
         }
 
         public void SetZoom(int index, double m, double c)
@@ -71,6 +77,13 @@ namespace SageFramePacer
         {
             long now = schedule.Wait();
             clock.Advance(now);
+            drawRate.Observe(now);
+            Marshal.WriteInt32(data, MeasuredRate, drawRate.Rate);
+            SetFloat(0xD40, drawRate.Rate / 1000.0);
+            art.Update(unchecked((uint)Marshal.ReadInt32(gameClock)));
+            Marshal.WriteInt32(data, ArtFrame, art.Frame);
+            Marshal.WriteInt32(data, ArtCeil, art.Ceiling);
+            Marshal.WriteInt32(data, ArtChanged, art.Changed ? 1 : 0);
             double seconds = clock.Seconds;
             double scale = 30 * seconds;
             visualMs += clock.Milliseconds;

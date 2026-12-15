@@ -79,4 +79,59 @@ namespace SageFramePacer
             partialMs %= frequency;
         }
     }
+
+    // A few legacy timers store a duration in *rendered frames*. For those
+    // sites only, estimate the rate of real draws over a short window. Never
+    // feed this estimate to the scheduler or use it to scale absolute clocks.
+    internal sealed class DrawRate
+    {
+        readonly int cap;
+        readonly long frequency;
+        long baseline;
+        int frames;
+        public int Rate { get; private set; }
+
+        public DrawRate(int cap, long frequency)
+        {
+            this.cap = cap;
+            this.frequency = frequency;
+            Rate = cap == 0 ? 240 : cap;
+        }
+
+        public void Observe(long now)
+        {
+            long span = now - baseline;
+            if (baseline == 0 || span > frequency / 2 || span < 0)
+            {
+                baseline = now;
+                frames = 0;
+                return;
+            }
+            ++frames;
+            if (span * 4 < frequency) return;
+            int actual = (int)((frames * frequency + span / 2) / span);
+            if (cap != 0 && actual >= cap * 97 / 100) actual = cap;
+            Rate = Math.Max(30, Math.Min(actual, 10000));
+            baseline = now;
+            frames = 0;
+        }
+    }
+
+    // Art assets count in thirtieths of a second. Derive absolute frames
+    // from the pausable in-game clock, so dropped and sub-ms draws are safe.
+    internal sealed class ArtClock
+    {
+        public int Frame { get; private set; }
+        public int Ceiling { get; private set; }
+        public bool Changed { get; private set; }
+
+        public void Update(uint ms)
+        {
+            long units = (long)ms * 30;
+            int current = (int)(units / 1000);
+            Changed = Frame != current;
+            Frame = current;
+            Ceiling = (int)((units + 999) / 1000);
+        }
+    }
 }

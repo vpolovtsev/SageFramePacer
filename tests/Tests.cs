@@ -50,17 +50,31 @@ internal static class Tests
             timer.Advance(now + freq);
             Check(timer.Deadline == now + freq + freq / fps, "missed deadline causes burst");
         }
+        var art = new ArtClock();
+        art.Update(33);
+        Check(art.Frame == 0 && art.Ceiling == 1, "early animation step");
+        art.Update(34);
+        Check(art.Frame == 1 && art.Changed, "missing animation step");
+        art.Update(34);
+        Check(!art.Changed, "paused animation advanced");
+        art.Update(10000000);
+        Check(art.Frame == 300000 && art.Ceiling == 300000, "accumulated art drift");
+        art.Update(0);
+        Check(art.Changed && art.Frame == 0, "new match did not reset art time");
         foreach (int fps in new[] { 30, 31, 59, 60, 75, 120, 144, 165, 240, 360, 1000, 2579 })
         {
+            var meter = new DrawRate(FrameRate.Unlimited, freq);
             var clock = new VisualClock(freq);
             int total = 0;
             double seconds = 0;
             for (int i = 0; i <= fps * 10; ++i)
             {
                 clock.Advance(i * freq / fps);
+                meter.Observe(freq + i * freq / fps);
                 total += clock.Milliseconds;
                 seconds += clock.Seconds;
             }
+            Check(meter.Rate == fps, "variable draw rate estimate");
             Check(total == 10000 && Math.Abs(seconds - 10) < 1e-8, "visual time tied to frame count");
             clock.Advance(60 * freq);
             Check(clock.Milliseconds == 0, "load interval became a visual step");
