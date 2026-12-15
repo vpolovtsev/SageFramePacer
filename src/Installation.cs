@@ -1,0 +1,205 @@
+// SageFramePacer, 2026. GPL-3.0-or-later.
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Reflection;
+using System.Text;
+using System.Threading;
+
+namespace SageFramePacer
+{
+    internal sealed class InstallState
+    {
+        public bool Installed, Stats;
+        public int Cap = 60;
+        public string Conflict;
+        public bool CanApply { get { return Conflict == null; } }
+    }
+
+    internal sealed class Installation
+    {
+        const string Header = "; SageFramePacer 1";
+        readonly Game game;
+        readonly string exe, dir, config, module, adapter;
+
+        public Installation(Game selected, string folder)
+        {
+            if (string.IsNullOrWhiteSpace(folder)) throw new ArgumentException("Choose the game folder first.");
+            game = selected;
+            exe = Path.GetFullPath(Path.Combine(folder, game.RelativeExe));
+            dir = Path.GetDirectoryName(exe);
+            config = Path.Combine(dir, Game.Settings);
+            module = Path.Combine(dir, Game.Module);
+            adapter = Path.Combine(dir, game.Adapter);
+        }
+
+        static byte[] Resource(string name)
+        {
+            using (var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream(name))
+            {
+                if (stream == null) throw new InvalidDataException("This build is missing " + name + ".");
+                using (var bytes = new MemoryStream())
+                {
+                    stream.CopyTo(bytes);
+                    return bytes.ToArray();
+                }
+            }
+        }
+
+        static string ReadSetting(string[] lines, string key)
+        {
+            foreach (string line in lines)
+                if (line.StartsWith(key + "=", StringComparison.OrdinalIgnoreCase)) return line.Substring(key.Length + 1).Trim();
+            return "";
+        }
+
+        static bool Unchanged(string path, string hash)
+        {
+            return !File.Exists(path) || Game.Hash(File.ReadAllBytes(path)) == hash;
+        }
+
+        public InstallState Inspect()
+        {
+            var state = new InstallState();
+            foreach (string path in new[] { adapter, module, config, Path.Combine(dir, Game.Log), Path.Combine(dir, Game.Metrics) })
+                if (Directory.Exists(path) || (File.Exists(path) && (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0))
+                {
+                    state.Conflict = "A folder or link is in the way at " + path;
+                    return state;
+                }
+            if (File.Exists(config))
+            {
+                var lines = File.ReadAllLines(config);
+                if (lines.Length == 0 || lines[0] != Header || ReadSetting(lines, "Game") != game.Id)
+                    state.Conflict = "Unrecognized settings file. Check " + config;
+                else if (!Unchanged(adapter, ReadSetting(lines, "AdapterSHA256")) ||
+                         !Unchanged(module, ReadSetting(lines, "RuntimeSHA256")))
+                    state.Conflict = "The installed DLLs have changed. Check for other mods in " + dir;
+                else
+                {
+                    state.Installed = true;
+                    state.Stats = ReadSetting(lines, "Stats") == "1";
+                    try { state.Cap = FrameRate.Parse(ReadSetting(lines, "FPS")); }
+                    catch (ArgumentException) { state.Cap = 60; }
+                }
+            }
+            else if (File.Exists(adapter) || File.Exists(module))
+                state.Conflict = "An existing mod uses " + (File.Exists(adapter) ? adapter : module) + ". It will be left alone.";
+            else if (File.Exists(Path.Combine(dir, Game.Log)) || File.Exists(Path.Combine(dir, Game.Metrics)))
+                state.Conflict = "Move the old SageFramePacer log files out of " + dir + " first.";
+            return state;
+        }
+
+        public void Verify()
+        {
+            if (!File.Exists(exe)) throw new FileNotFoundException("Choose the folder containing " + game.RelativeExe + ".");
+            if (dir.Length > 220) throw new IOException("The game folder path is too long. Choose a shorter path.");
+            if (!game.Matches(exe, File.ReadAllBytes(exe)))
+                throw new InvalidDataException("Unsupported executable. This release requires the unmodified Steam build of " +
+                                               game.Title + " " + game.Version + ".");
+        }
+
+        public void Apply(int cap, bool stats)
+        {
+            FrameRate.Parse(FrameRate.Format(cap));
+            Verify();
+            byte[] native = Resource(game.Adapter), managed = Resource(Game.Module);
+            byte[] settings = Encoding.ASCII.GetBytes(string.Join("\r\n", Header, "Game=" + game.Id,
+                "FPS=" + FrameRate.Format(cap), "Stats=" + (stats ? "1" : "0"), "AdapterSHA256=" + Game.Hash(native),
+                "RuntimeSHA256=" + Game.Hash(managed), ""));
+            Change(new[] { managed, settings, native });
+        }
+
+        public void Restore()
+        {
+            // After a Steam update the executable hash may have changed. Restore
+            // only cares about the identity of the patch's own files.
+            Change(null);
+        }
+
+        void Change(byte[][] payload)
+        {
+            using (var gate = new Mutex(false, @"Local\SageFramePacer-" + game.Id))
+            {
+                try
+                {
+                    if (!gate.WaitOne(0)) throw new IOException("Another instance is already updating this game.");
+                }
+                catch (AbandonedMutexException) { }
+                try
+                {
+                    InstallState state = Inspect();
+                    if (state.Conflict != null) throw new IOException(state.Conflict);
+                    if (payload == null && !state.Installed) return;
+                    foreach (var process in Process.GetProcessesByName(Path.GetFileName(exe)))
+                        using (process)
+                        {
+                            bool running;
+                            try { running = !process.HasExited && string.Equals(process.MainModule.FileName, exe, StringComparison.OrdinalIgnoreCase); }
+                            catch (InvalidOperationException) { continue; }
+                            catch (System.ComponentModel.Win32Exception) { running = true; }
+                            if (running) throw new IOException("Close " + game.Title + " before changing its settings.");
+                        }
+
+                    var files = new List<string> { module, config, adapter };
+                    if (payload == null)
+                    {
+                        files.Insert(0, Path.Combine(dir, Game.Log));
+                        files.Insert(0, Path.Combine(dir, Game.Metrics));
+                    }
+                    Replace(files.ToArray(), payload);
+                }
+                finally { gate.ReleaseMutex(); }
+            }
+        }
+
+        // Prepare everything before removing a single file. Disable the game's
+        // adapter first, re-enable it last and put back the previous set on error.
+        internal static void Replace(string[] paths, byte[][] payload)
+        {
+            string suffix = "." + Guid.NewGuid().ToString("N").Substring(0, 10);
+            var saved = new List<string>();
+            var added = new List<string>();
+            var staged = new List<string>();
+            try
+            {
+                if (payload != null)
+                {
+                    for (int i = 0; i < paths.Length; ++i)
+                    {
+                        string stage = paths[i] + suffix;
+                        using (var stream = new FileStream(stage, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                        {
+                            staged.Add(stage);
+                            stream.Write(payload[i], 0, payload[i].Length);
+                        }
+                    }
+                }
+                for (int i = paths.Length - 1; i >= 0; --i)
+                    if (File.Exists(paths[i]))
+                    {
+                        File.Move(paths[i], paths[i] + suffix + ".old");
+                        saved.Add(paths[i]);
+                    }
+                for (int i = 0; i < staged.Count; ++i)
+                {
+                    File.Move(staged[i], paths[i]);
+                    added.Add(paths[i]);
+                }
+            }
+            catch
+            {
+                foreach (string path in added) File.Delete(path);
+                saved.Reverse();
+                foreach (string path in saved) File.Move(path + suffix + ".old", path);
+                throw;
+            }
+            finally
+            {
+                foreach (string file in staged) if (File.Exists(file)) File.Delete(file);
+            }
+            foreach (string path in saved) File.Delete(path + suffix + ".old");
+        }
+    }
+}

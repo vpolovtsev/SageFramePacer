@@ -1,0 +1,135 @@
+// SageFramePacer, 2026. GPL-3.0-or-later.
+using System;
+using System.IO;
+using System.Linq;
+using SageFramePacer;
+
+internal static class Tests
+{
+    static int assertions;
+
+    static void Check(bool test, string message)
+    {
+        assertions++;
+        if (!test) throw new Exception(message);
+    }
+
+    static void Throws<T>(Action action, string message) where T : Exception
+    {
+        try { action(); }
+        catch (T) { assertions++; return; }
+        throw new Exception(message);
+    }
+
+    static void Rates()
+    {
+        foreach (string value in new[] { "", null, "29", "-1", "59.9", "+60", "1e2", "1001", "9999999999999", "unlim", "0x90" })
+            Throws<ArgumentException>(() => FrameRate.Parse(value), "accepted invalid rate " + value);
+        foreach (string value in new[] { "Unlimited", " unlimited ", "0", "UNLIMITED" })
+            Check(FrameRate.Parse(value) == 0, "unlimited alias");
+        for (int fps = FrameRate.Min; fps <= FrameRate.Max; ++fps)
+            Check(FrameRate.Parse(FrameRate.Format(fps)) == fps, "cap round trip");
+    }
+
+    static void Clocks()
+    {
+        const long freq = 10000019L;
+        var unlocked = new FrameSchedule(FrameRate.Unlimited, freq);
+        unlocked.Advance(freq);
+        Check(unlocked.Deadline == 0, "unlimited scheduled a wait");
+        for (int fps = 30; fps <= 1000; ++fps)
+        {
+            var timer = new FrameSchedule(fps, freq);
+            long now = freq;
+            for (int i = 1; i <= fps; i++)
+            {
+                timer.Advance(now);
+                now = timer.Deadline;
+                Check(now == freq + (long)i * freq / fps, "deadline drift");
+            }
+            timer.Advance(now + freq);
+            Check(timer.Deadline == now + freq + freq / fps, "missed deadline causes burst");
+        }
+        foreach (int fps in new[] { 30, 31, 59, 60, 75, 120, 144, 165, 240, 360, 1000, 2579 })
+        {
+            var clock = new VisualClock(freq);
+            int total = 0;
+            double seconds = 0;
+            for (int i = 0; i <= fps * 10; ++i)
+            {
+                clock.Advance(i * freq / fps);
+                total += clock.Milliseconds;
+                seconds += clock.Seconds;
+            }
+            Check(total == 10000 && Math.Abs(seconds - 10) < 1e-8, "visual time tied to frame count");
+            clock.Advance(60 * freq);
+            Check(clock.Milliseconds == 0, "load interval became a visual step");
+            clock.Advance(60 * freq + freq / 6);
+            Check(clock.Milliseconds <= 67, "single step too large");
+        }
+    }
+
+    static void Files(string root)
+    {
+        var paths = Steam.ParseLibraries(new[] { "\"libraryfolders\"", "  \"path\"  \"D:\\\\Game Library\"", "\"size\"  \"0\"" });
+        Check(paths.Single() == @"D:\Game Library", "Steam library path");
+        foreach (Game game in Game.All)
+        {
+            string folder = Path.Combine(root, "steamapps", "common", game.Folder);
+            string exe = Path.Combine(folder, game.RelativeExe);
+            string dir = Path.GetDirectoryName(exe);
+            Directory.CreateDirectory(dir);
+            var app = new Installation(game, folder);
+            File.WriteAllText(exe, "fixture only");
+            Check(Steam.Find(game, new[] { root }) == folder, "Steam discovery: " + game.Id);
+            Throws<InvalidDataException>(() => app.Apply(144, true), "modified exe accepted");
+            Check(Directory.GetFiles(dir).Length == 1, "wrote to unsupported build");
+            string adapter = Path.Combine(dir, game.Adapter);
+            string module = Path.Combine(dir, Game.Module);
+            string config = Path.Combine(dir, Game.Settings);
+            File.WriteAllText(adapter, "another mod");
+            Check(!app.Inspect().CanApply, "existing adapter not detected");
+            Throws<IOException>(() => app.Restore(), "foreign file was removed");
+            Check(File.ReadAllText(adapter) == "another mod", "foreign file changed");
+            File.WriteAllText(config, "FPS=60");
+            Throws<IOException>(() => app.Restore(), "foreign ini was removed");
+            File.WriteAllText(module, "ours");
+            File.WriteAllLines(config, new[] { "; SageFramePacer 1", "Game=" + game.Id,
+                "FPS=Unlimited", "Stats=1", "RuntimeSHA256=" + Game.Hash(File.ReadAllBytes(module)),
+                "AdapterSHA256=" + Game.Hash(File.ReadAllBytes(adapter)) });
+            Check(app.Inspect().Installed && app.Inspect().Stats && app.Inspect().Cap == 0, "reading installed settings");
+            File.WriteAllText(adapter, "changed");
+            Throws<IOException>(() => app.Restore(), "changed DLL was removed");
+            File.WriteAllText(adapter, "another mod");
+            app.Restore();
+            app.Restore();
+            Check(Directory.GetFiles(dir).Single() == exe, "restore changed stock file");
+        }
+
+        string first = Path.Combine(root, "first.bin"), last = Path.Combine(root, "last.bin");
+        File.WriteAllText(first, "original");
+        Directory.CreateDirectory(last);
+        var payload = new[] { new byte[] { 1 }, new byte[] { 2 } };
+        Throws<IOException>(() => Installation.Replace(new[] { first, last }, payload), "expected staged rename failure");
+        Check(File.ReadAllText(first) == "original" && Directory.GetFiles(root).Length == 1, "rollback incomplete");
+        Directory.Delete(last);
+        Installation.Replace(new[] { first, last }, payload);
+        Check(File.ReadAllBytes(first).Single() == 1 && File.ReadAllBytes(last).Single() == 2, "new files not committed");
+        Throws<ArgumentException>(() => Manager.Run(new[] { "--game", "ra3", "--fps", "144", "--remove" },
+                                                TextWriter.Null), "conflicting command accepted");
+    }
+
+    static int Main()
+    {
+        var root = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "SageFramePacer-" + Guid.NewGuid().ToString("N")));
+        try
+        {
+            Rates();
+            Clocks();
+            Files(root.FullName);
+            Console.WriteLine("{0} checks passed.", assertions);
+            return 0;
+        }
+        finally { root.Delete(true); }
+    }
+}

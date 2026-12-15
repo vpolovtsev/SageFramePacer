@@ -1,0 +1,195 @@
+// SageFramePacer, 2026. GPL-3.0-or-later.
+using System;
+using System.Drawing;
+using System.IO;
+using System.Windows.Forms;
+
+namespace SageFramePacer
+{
+    internal sealed class MainWindow : Form
+    {
+        static readonly Color Navy = Color.FromArgb(21, 36, 55), Ink = Color.FromArgb(26, 43, 64);
+        static readonly Color Muted = Color.FromArgb(76, 95, 118), Blue = Color.FromArgb(15, 95, 193);
+        static readonly Color Good = Color.FromArgb(0, 111, 81), Error = Color.FromArgb(169, 50, 25);
+        readonly string[] folders = new string[Game.All.Length];
+        readonly Button[] tabs = new Button[Game.All.Length];
+        readonly Label title, version, result, summary;
+        readonly TextBox folder;
+        readonly ComboBox rate;
+        readonly Button apply, restore;
+        readonly CheckBox stats;
+        int current;
+        Game Selected { get { return Game.All[current]; } }
+
+        public MainWindow()
+        {
+            SuspendLayout();
+            Text = "Sage Frame Pacer";
+            ClientSize = new Size(788, 486);
+            AutoScaleMode = AutoScaleMode.Dpi;
+            AutoScaleDimensions = new SizeF(96, 96);
+            StartPosition = FormStartPosition.CenterScreen;
+            FormBorderStyle = FormBorderStyle.FixedSingle;
+            MaximizeBox = false;
+            BackColor = Color.White;
+            ForeColor = Ink;
+            Font = new Font("Segoe UI", 10);
+            var rail = new Panel { BackColor = Navy, Location = Point.Empty, Size = new Size(244, 486) };
+            Controls.Add(rail);
+            AddText(rail, "SAGE", 22, 19, 198, 21, 10, Color.FromArgb(129, 214, 235), true);
+            AddText(rail, "Frame Pacer", 20, 38, 218, 38, 19, Color.White, true);
+            AddText(rail, "SELECT A GAME", 22, 105, 200, 22, 9, Color.FromArgb(168, 188, 211), true);
+            string[] libraries = Steam.Libraries();
+            int initial = -1;
+            for (int i = 0; i < Game.All.Length; i++)
+            {
+                int index = i;
+                Game game = Game.All[i];
+                folders[i] = Steam.Find(game, libraries);
+                if (initial < 0 && folders[i] != "") initial = i;
+                Button tab = AddButton(rail, game.Title, 12, 136 + i * 54, 220, 48, Navy, Color.White);
+                tab.TextAlign = ContentAlignment.MiddleLeft;
+                tab.Padding = new Padding(8, 0, 0, 0);
+                tab.Click += delegate { ShowGame(index); };
+                tabs[i] = tab;
+            }
+            AddText(rail, "The cap is saved separately\r\nfor each game.", 22, 407, 206, 54, 10,
+                    Color.FromArgb(188, 202, 220), false);
+
+            title = AddText(this, "", 273, 23, 493, 37, 18, Ink, true);
+            version = AddText(this, "", 276, 61, 480, 26, 10, Muted, false);
+            AddText(this, "Game folder", 276, 106, 255, 24, 10, Ink, true);
+            folder = new TextBox { ReadOnly = true, BackColor = Color.White, AccessibleName = "Game folder" };
+            Place(this, folder, 278, 134, 373, 28);
+            Button browse = AddButton(this, "Browse...", 661, 130, 99, 33, Color.FromArgb(231, 238, 248), Ink);
+            browse.Click += Browse;
+
+            AddText(this, "Frame rate cap", 276, 186, 220, 23, 10, Ink, true);
+            rate = new ComboBox { DropDownStyle = ComboBoxStyle.DropDown, AccessibleName = "Frame rate cap",
+                                  MaxDropDownItems = 13, Font = new Font("Segoe UI", 12), MaxLength = 12 };
+            rate.Items.AddRange(new object[] { "30", "60", "75", "90", "100", "120", "144", "165", "180", "240", "360", "480", "Unlimited" });
+            Place(this, rate, 278, 214, 155, 34);
+            AddText(this, "Choose a preset, type 30–1000 FPS,\r\nor select Unlimited.", 452, 204, 307, 52, 10, Muted, false);
+            stats = new CheckBox { Text = "Record frame rate and game timing to CSV", ForeColor = Ink };
+            Place(this, stats, 278, 267, 478, 30);
+            summary = AddText(this, "", 276, 309, 482, 30, 10, Ink, true);
+            result = AddText(this, "", 276, 339, 484, 65, 10, Muted, false);
+            restore = AddButton(this, "Restore original", 278, 416, 167, 42, Color.FromArgb(231, 238, 248), Ink);
+            apply = AddButton(this, "Apply cap", 566, 416, 194, 42, Blue, Color.White);
+            restore.Click += delegate { Save(true); };
+            apply.Click += delegate { Save(false); };
+            rate.TextChanged += delegate { ValidateRate(); };
+            AcceptButton = apply;
+            ResumeLayout(false);
+            ShowGame(Math.Max(initial, 0));
+        }
+
+        static void Place(Control parent, Control c, int x, int y, int w, int h)
+        {
+            c.Bounds = new Rectangle(x, y, w, h);
+            parent.Controls.Add(c);
+        }
+
+        static Label AddText(Control parent, string text, int x, int y, int w, int h, float size, Color color, bool bold)
+        {
+            var label = new Label { AutoSize = false, Text = text, ForeColor = color, UseMnemonic = false,
+                Font = new Font("Segoe UI", size, bold ? FontStyle.Bold : FontStyle.Regular) };
+            Place(parent, label, x, y, w, h);
+            return label;
+        }
+
+        static Button AddButton(Control parent, string text, int x, int y, int w, int h, Color background, Color foreground)
+        {
+            var button = new Button { FlatStyle = FlatStyle.Flat, Text = text, ForeColor = foreground,
+                BackColor = background, Font = new Font("Segoe UI", 10, FontStyle.Bold), Cursor = Cursors.Hand };
+            button.FlatAppearance.BorderSize = 0;
+            Place(parent, button, x, y, w, h);
+            return button;
+        }
+
+        void Browse(object sender, EventArgs e)
+        {
+            using (var picker = new FolderBrowserDialog())
+            {
+                picker.Description = "Choose the " + Selected.Title + " folder containing " + Selected.RelativeExe;
+                picker.ShowNewFolderButton = false;
+                if (Directory.Exists(folder.Text)) picker.SelectedPath = folder.Text;
+                if (picker.ShowDialog(this) != DialogResult.OK) return;
+                folders[current] = picker.SelectedPath;
+                ShowGame(current);
+            }
+        }
+
+        void ShowGame(int index)
+        {
+            current = index;
+            foreach (Button tab in tabs) tab.BackColor = Navy;
+            tabs[current].BackColor = Blue;
+            title.Text = Selected.Title;
+            version.Text = "Steam  /  " + Selected.Version + "     ·     Single-player";
+            folder.Text = folders[index];
+            folder.SelectionStart = folder.Text.Length;
+            folder.ScrollToCaret();
+            rate.Enabled = stats.Enabled = restore.Enabled = apply.Enabled = false;
+            rate.Text = "60";
+            stats.Checked = false;
+            summary.Text = "Game folder needed";
+            summary.ForeColor = Ink;
+            result.ForeColor = Muted;
+            result.Text = "Browse to the game folder containing " + Selected.RelativeExe + ".";
+            if (folder.Text == "") return;
+            try
+            {
+                var install = new Installation(Selected, folder.Text);
+                var state = install.Inspect();
+                if (!state.CanApply) throw new IOException(state.Conflict);
+                restore.Enabled = state.Installed;
+                install.Verify();
+                rate.Enabled = stats.Enabled = true;
+                rate.Text = FrameRate.Format(state.Cap);
+                stats.Checked = state.Stats;
+                apply.Text = state.Installed ? "Save changes" : "Apply cap";
+                summary.ForeColor = state.Installed ? Good : Ink;
+                summary.Text = state.Installed
+                    ? "Installed   /   " + (state.Cap == 0 ? "Unlimited" : rate.Text + " FPS")
+                    : "Original game timing";
+                result.Text = "Close the game before applying changes. Start it normally afterward. VSync or a driver cap can still limit FPS.";
+                ValidateRate();
+            }
+            catch (Exception e) { ShowError(e); }
+        }
+
+        void ValidateRate()
+        {
+            try
+            {
+                FrameRate.Parse(rate.Text);
+                apply.Enabled = rate.Enabled;
+            }
+            catch (ArgumentException) { apply.Enabled = false; }
+        }
+
+        void ShowError(Exception error)
+        {
+            summary.Text = "Could not apply changes";
+            summary.ForeColor = Error;
+            result.ForeColor = Ink;
+            result.Text = error.Message;
+        }
+
+        void Save(bool remove)
+        {
+            try
+            {
+                var install = new Installation(Selected, folder.Text);
+                if (remove) install.Restore();
+                else install.Apply(FrameRate.Parse(rate.Text), stats.Checked);
+                ShowGame(current);
+                result.Text = remove ? "The patch has been removed. Launch the game as usual."
+                                     : "Saved. Launch the game as usual. Disable VSync in the game if you want to exceed your display's refresh rate.";
+                result.ForeColor = Good;
+            }
+            catch (Exception e) { ShowError(e); }
+        }
+    }
+}
