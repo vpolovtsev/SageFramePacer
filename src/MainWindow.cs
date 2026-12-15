@@ -24,7 +24,7 @@ namespace SageFramePacer
         public MainWindow()
         {
             SuspendLayout();
-            Text = "Sage Frame Pacer";
+            Text = "Sage Frame Pacer   " + Release.Version;
             ClientSize = new Size(788, 486);
             AutoScaleMode = AutoScaleMode.Dpi;
             AutoScaleDimensions = new SizeF(96, 96);

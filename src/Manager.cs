@@ -34,9 +34,14 @@ namespace SageFramePacer
 
         internal static int Run(string[] args, TextWriter output)
         {
+            if (args.Length == 1 && args[0] == "--version")
+            {
+                output.WriteLine("SageFramePacer " + Release.Version);
+                return 0;
+            }
             if (args.Length == 1 && (args[0] == "--help" || args[0] == "/?"))
             {
-                output.WriteLine("SageFramePacer --list");
+                output.WriteLine("SageFramePacer --list | --version");
                 output.WriteLine("SageFramePacer --game GAME [--dir FOLDER] --fps 30..1000|Unlimited [--stats]");
                 output.WriteLine("SageFramePacer --game GAME [--dir FOLDER] --verify|--remove");
                 output.WriteLine("GAME is ra3, uprising, tw or kw. Omit --dir to find the Steam install.");

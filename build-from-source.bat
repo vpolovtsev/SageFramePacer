@@ -6,13 +6,14 @@ set "CSC=%WINDIR%\Microsoft.NET\Framework\v4.0.30319\csc.exe"
 if not exist build mkdir build
 if not exist "%CSC%" (echo Install .NET Framework 4.8. & goto error)
 call dll\build.bat "%SAGE_GCC%" || goto error
-set "FLAGS=/nologo /optimize+ /platform:x86 /r:System.Core.dll"
-set "COMMON=src\Games.cs src\Timing.cs"
+set "FLAGS=/nologo /optimize+ /platform:x86 /codepage:65001 /r:System.Core.dll"
+set "BASE=src\Version.cs src\Games.cs"
+set "COMMON=%BASE% src\Timing.cs"
 "%CSC%" %FLAGS% /target:library /out:build\SageFramePacer.Runtime.dll %COMMON% src\FrameRuntime.cs src\Unlocker.cs || goto error
 set "RES=/resource:build\d3d9.dll,d3d9.dll /resource:build\dinput8.dll,dinput8.dll /resource:build\SageFramePacer.Runtime.dll,SageFramePacer.Runtime.dll"
 set "UI=/r:System.Drawing.dll /r:System.Windows.Forms.dll"
 set "MANAGER=src\Installation.cs src\Steam.cs src\Manager.cs src\MainWindow.cs"
-"%CSC%" %FLAGS% %RES% %UI% /target:winexe /out:build\SageFramePacer.exe src\Games.cs %MANAGER% || goto error
+"%CSC%" %FLAGS% %RES% %UI% /target:winexe /out:build\SageFramePacer.exe %BASE% %MANAGER% || goto error
 echo Built build\SageFramePacer.exe
 if /I "%~1"=="test" (
     "%CSC%" %FLAGS% %UI% /target:exe /main:Tests /out:build\Tests.exe %COMMON% %MANAGER% tests\Tests.cs || goto error

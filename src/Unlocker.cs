@@ -13,7 +13,7 @@ using System.Threading;
 
 static class Program
 {
-    public const string Version = "0.1.0";
+    public const string Version = Release.Version;
     const uint ImageBase = 0x400000;
 
     // called from inside the game (dll/proxy.c)
@@ -67,7 +67,7 @@ static class Program
         // client frame difference is zero while paused and one on a draw.
         Write(c.CatchUp + (c.Cnc3 ? 1u : 2u), BitConverter.GetBytes(deltaMs));
     }
-    static bool pfxShaderGame;   // the particle removal was found: ra3 / uprising / tw / kw
+    static bool pfxShaderGame;   // RA3 and Uprising have the Direct3D 9 import
 
     static FrameRuntime timing;
     static uint newTickFlag, modeCheckFn;   // batches: the "new tick?" flag and the engine function
@@ -96,6 +96,7 @@ static class Program
                 throw new InvalidOperationException("The game's timing has already been modified.");
             timing = new FrameRuntime(options, dir);
             ApplyPatches(img, FrameRuntime.ReferenceRate);
+            CommitGameTiming(img);
             timing.StartSettingsMonitor();
             WriteLog(dir, DateTime.Now + "  SageFramePacer " + Version + "  " + game.Title + " " + game.Version +
                 "  FPS=" + FrameRate.Format(options.Cap) + "\r\n" + found + "\r\n" + patched + "\r\n");
@@ -251,14 +252,14 @@ static class Program
             Write(stub, s.Done(0x10));
             Write(pfxCull.Site, new byte[] { 0xE8 }.Concat(BitConverter.GetBytes(stub - (pfxCull.Site + 5))).ToArray());   // call stub
         }
-        patchFps = fps; pfxShaderGame = pfxCull != null;
+        patchFps = fps; pfxShaderGame = limiterRA3 && pfxCull != null;
 
-        FlushCode();
+        if (memOverlaps.Count != 0)
+            throw new InvalidOperationException("Overlapping timing data: " + string.Join(", ", memOverlaps.Distinct()));
 
         // where everything went, so a crash address in the log can be matched to a fix
         Func<IEnumerable<uint>, string> hex = l => string.Join(" ", l.Where(a => a != 0).Select(a => "0x" + a.ToString("X")));
         patched = "patch memory 0x" + ((uint)mem).ToString("X") + "-0x" + ((uint)mem + patchMemSize - 1).ToString("X") +
-            (memOverlaps.Count > 0 ? "\r\nPATCH MEMORY OVERLAP (please report): " + string.Join(", ", memOverlaps.Distinct()) : "") +
             "\r\nsites: fps " + hex(sites) + " | fades " + hex(fades) + " | anim2d " + hex(anim2d) + " | construction " + hex(new[] { unpack }) +
             " | limiter " + hex(new[] { limiter }) + " | scroll " + hex(new[] { scrollSlot }) +
             " | interp " + hex(interpWindow) + " | models " + hex(new[] { modelStep }) + " | particles " + hex(new[] { pfxSite }) +
@@ -290,11 +291,7 @@ static class Program
         byte[] addr = BitConverter.GetBytes(target);
         foreach (uint va in operands)
         {
-            uint old;
-            if (!Protect((IntPtr)va, (UIntPtr)4, PAGE_EXECUTE_READWRITE, out old))
-                throw new Exception("couldn't unprotect game memory");
             Write(va, addr);
-            Protect((IntPtr)va, (UIntPtr)4, old, out old);
         }
     }
 
@@ -465,11 +462,7 @@ static class Program
             if (img[o + 3] == 0x83 && img[o + 4] == 0xC4) code.AddRange(new byte[] { 0x83, 0xC4, img[o + 5] });
             code.Add(0xE8);
             code.AddRange(u(stubVa - (site + (uint)code.Count + 4)));
-            uint old;
-            if (!Protect((IntPtr)site, (UIntPtr)code.Count, PAGE_EXECUTE_READWRITE, out old))
-                throw new Exception("couldn't unprotect game memory");
             Write(site, code.ToArray());
-            Protect((IntPtr)site, (UIntPtr)code.Count, old, out old);
         }
     }
 
@@ -543,11 +536,7 @@ static class Program
         foreach (uint site in sites)
         {
             var p = new List<byte> { 0xE8 }; p.AddRange(u(stubVa - (site + 5))); p.AddRange(Enumerable.Repeat((byte)0x90, 8));
-            uint old;
-            if (!Protect((IntPtr)site, (UIntPtr)13, PAGE_EXECUTE_READWRITE, out old))
-                throw new Exception("couldn't unprotect game memory");
             Write(site, p.ToArray());
-            Protect((IntPtr)site, (UIntPtr)13, old, out old);
         }
     }
 
@@ -580,11 +569,7 @@ static class Program
         s.AddRange(new byte[] { 0xC7, 0x44, 0x24, 0x04 }); s.AddRange(u(tmpVa));      // mov [esp+4],tmp
         s.Add(0xE9); s.AddRange(u(func - (stubVa + (uint)s.Count + 4)));              // jmp scrollBy
         Write(stubVa, s.ToArray());
-        uint old;
-        if (!Protect((IntPtr)slot, (UIntPtr)4, PAGE_EXECUTE_READWRITE, out old))
-            throw new Exception("couldn't unprotect game memory");
         Write(slot, u(stubVa));
-        Protect((IntPtr)slot, (UIntPtr)4, old, out old);
     }
 
     // held camera keys
@@ -889,11 +874,7 @@ static class Program
         const byte frames = 127;
         foreach (uint s in sites)
         {
-            uint old;
-            if (!Protect((IntPtr)s, (UIntPtr)1, PAGE_EXECUTE_READWRITE, out old))
-                throw new Exception("couldn't unprotect game memory");
             Write(s, new[] { frames });
-            Protect((IntPtr)s, (UIntPtr)1, old, out old);
         }
     }
 
@@ -1116,11 +1097,7 @@ static class Program
         foreach (var s in hooks)
         {
             var p = new List<byte> { 0xE8 }; p.AddRange(u(s.Item2 - (s.Item1 + 5))); p.Add(0x90);
-            uint old;
-            if (!Protect((IntPtr)s.Item1, (UIntPtr)6, PAGE_EXECUTE_READWRITE, out old))
-                throw new Exception("couldn't unprotect game memory");
             Write(s.Item1, p.ToArray());
-            Protect((IntPtr)s.Item1, (UIntPtr)6, old, out old);
         }
     }
 
@@ -1175,10 +1152,7 @@ static class Program
             // start + duration in the same units
             foreach (uint op in new[] { block + 0x2F, block + 0x6D, block + 0xAD })
             {
-                uint o;
-                Protect((IntPtr)op, (UIntPtr)4, PAGE_EXECUTE_READWRITE, out o);
                 Write(op, u(fpmFineVa));
-                Protect((IntPtr)op, (UIntPtr)4, o, out o);
             }
         }
         var s = new List<byte> { 0x51, 0x8B, 0x0D }; s.AddRange(u(logic));   // fallback, whole ticks
@@ -1201,11 +1175,7 @@ static class Program
         var p2 = new List<byte> { 0xE8 }; p2.AddRange(u(stubVa - (s2 + 5))); p2.AddRange(Enumerable.Repeat((byte)0x90, 8));
         foreach (var site in new[] { Tuple.Create(s1, p1.ToArray()), Tuple.Create(s2, p2.ToArray()) })
         {
-            uint old;
-            if (!Protect((IntPtr)site.Item1, (UIntPtr)site.Item2.Length, PAGE_EXECUTE_READWRITE, out old))
-                throw new Exception("couldn't unprotect game memory");
             Write(site.Item1, site.Item2);
-            Protect((IntPtr)site.Item1, (UIntPtr)site.Item2.Length, old, out old);
         }
     }
 
@@ -2060,11 +2030,7 @@ static class Program
         Write(stubVa, VisualGate(stubVa, sim, accVa, fpsVa + FrameRuntime.ArtFrame));
         var call = new List<byte> { 0xE8 };
         call.AddRange(BitConverter.GetBytes(stubVa - (site + 5)));
-        uint old;
-        if (!Protect((IntPtr)site, (UIntPtr)5, PAGE_EXECUTE_READWRITE, out old))
-            throw new Exception("couldn't unprotect game memory");
         Write(site, call.ToArray());
-        Protect((IntPtr)site, (UIntPtr)5, old, out old);
     }
 
     static List<int> Scan(byte[] d, int[] pat)
@@ -2115,15 +2081,71 @@ static class Program
         memWrites.Add(Tuple.Create(va, n));
     }
 
+    // Build the title's entire timing plan before altering game code.
+    // This list only exists in the verified game at startup. Scratch data
+    // is private until its first reference is committed.
+    static readonly List<Tuple<uint, byte[]>> gameTiming = new List<Tuple<uint, byte[]>>();
+
     static void Write(uint va, byte[] data)
     {
-        TrackWrite(va, data.Length);
-        uint old;
+        if (va >= patchMem && va - patchMem < patchMemSize)
+        {
+            if (data.Length > patchMemSize - (va - patchMem))
+                throw new InvalidOperationException("Timing data exceeds its allocated space.");
+            TrackWrite(va, data.Length);
+            Marshal.Copy(data, 0, (IntPtr)va, data.Length);
+            return;
+        }
+        gameTiming.Add(Tuple.Create(va, data));
+    }
 
-        if (!Protect((IntPtr)va, (UIntPtr)data.Length, PAGE_EXECUTE_READWRITE, out old))
-            throw new Exception(string.Format("couldn't write game memory at 0x{0:X}", va));
-        Marshal.Copy(data, 0, (IntPtr)va, data.Length);
-        Protect((IntPtr)va, (UIntPtr)data.Length, old, out old);
+    static void CommitGameTiming(byte[] img)
+    {
+        // Even the correct Steam version may already have another mod
+        // installed. Check all affected bytes before committing any edits.
+        foreach (var change in gameTiming)
+        {
+            uint va = change.Item1;
+            int n = change.Item2.Length;
+            if (va < ImageBase || va - ImageBase > img.Length - n)
+                throw new InvalidOperationException("Timing site outside the game image.");
+            byte[] current = Read(va, n);
+            for (int i = 0; i < n; ++i)
+                if (current[i] != img[(int)(va - ImageBase) + i])
+                    throw new InvalidOperationException("Game timing modified at 0x" + va.ToString("X") + ". Check for other mods.");
+        }
+        int done = 0;
+        try
+        {
+            foreach (var change in gameTiming)
+            {
+                SetGameTiming(change.Item1, change.Item2, 0, change.Item2.Length);
+                ++done;
+            }
+        }
+        catch
+        {
+            while (done > 0)
+            {
+                var change = gameTiming[--done];
+                SetGameTiming(change.Item1, img, (int)(change.Item1 - ImageBase), change.Item2.Length);
+            }
+            throw;
+        }
+        finally
+        {
+            gameTiming.Clear();
+            FlushCode();
+        }
+    }
+
+    static void SetGameTiming(uint va, byte[] source, int offset, int count)
+    {
+        uint old;
+        if (!Protect((IntPtr)va, (UIntPtr)count, PAGE_EXECUTE_READWRITE, out old))
+            throw new InvalidOperationException("Could not apply timing at 0x" + va.ToString("X"));
+        try { Marshal.Copy(source, offset, (IntPtr)va, count); }
+        finally { Protect((IntPtr)va, (UIntPtr)count, old, out old); }
     }
 
     [DllImport("kernel32.dll", SetLastError = true)]
