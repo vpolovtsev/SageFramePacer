@@ -59,9 +59,11 @@ namespace SageFramePacer
             title = AddText(this, "", 273, 23, 493, 37, 18, Ink, true);
             version = AddText(this, "", 276, 61, 480, 26, 10, Muted, false);
             AddText(this, "Game folder", 276, 106, 255, 24, 10, Ink, true);
-            folder = new TextBox { ReadOnly = true, BackColor = Color.White, AccessibleName = "Game folder" };
-            Place(this, folder, 278, 134, 373, 28);
-            Button browse = AddButton(this, "Browse...", 661, 130, 99, 33, Color.FromArgb(231, 238, 248), Ink);
+            folder = new TextBox { ReadOnly = true, BackColor = Color.White, AccessibleName = "Game folder",
+                                   Multiline = true, WordWrap = true, Font = new Font("Segoe UI", 9),
+                                   ScrollBars = ScrollBars.Vertical, BorderStyle = BorderStyle.FixedSingle };
+            Place(this, folder, 278, 130, 373, 42);
+            Button browse = AddButton(this, "Browse...", 661, 130, 99, 42, Color.FromArgb(231, 238, 248), Ink);
             browse.Click += Browse;
 
             AddText(this, "Frame rate cap", 276, 186, 220, 23, 10, Ink, true);
@@ -76,10 +78,14 @@ namespace SageFramePacer
             result = AddText(this, "", 276, 339, 484, 65, 10, Muted, false);
             restore = AddButton(this, "Restore original", 278, 416, 167, 42, Color.FromArgb(231, 238, 248), Ink);
             apply = AddButton(this, "Apply cap", 566, 416, 194, 42, Blue, Color.White);
+            restore.Visible = false;
             restore.Click += delegate { Save(true); };
             apply.Click += delegate { Save(false); };
             rate.TextChanged += delegate { ValidateRate(); };
-            AcceptButton = apply;
+            apply.EnabledChanged += delegate {
+                apply.BackColor = apply.Enabled ? Blue : Color.FromArgb(225, 231, 240);
+                apply.ForeColor = apply.Enabled ? Color.White : Muted;
+            };
             ResumeLayout(false);
             ShowGame(Math.Max(initial, 0));
         }
@@ -128,9 +134,11 @@ namespace SageFramePacer
             title.Text = Selected.Title;
             version.Text = "Steam  /  " + Selected.Version + "     ·     Single-player";
             folder.Text = folders[index];
-            folder.SelectionStart = folder.Text.Length;
+            folder.SelectionStart = 0;
             folder.ScrollToCaret();
             rate.Enabled = stats.Enabled = restore.Enabled = apply.Enabled = false;
+            restore.Visible = false;
+            apply.Text = "Apply cap";
             rate.Text = "60";
             stats.Checked = false;
             summary.Text = "Game folder needed";
@@ -143,7 +151,7 @@ namespace SageFramePacer
                 var install = new Installation(Selected, folder.Text);
                 var state = install.Inspect();
                 if (!state.CanApply) throw new IOException(state.Conflict);
-                restore.Enabled = state.Installed;
+                restore.Visible = restore.Enabled = state.Installed;
                 install.Verify();
                 rate.Enabled = stats.Enabled = true;
                 rate.Text = FrameRate.Format(state.Cap);
@@ -171,7 +179,7 @@ namespace SageFramePacer
 
         void ShowError(Exception error)
         {
-            summary.Text = "Could not apply changes";
+            summary.Text = "Check this installation";
             summary.ForeColor = Error;
             result.ForeColor = Ink;
             result.Text = error.Message;
