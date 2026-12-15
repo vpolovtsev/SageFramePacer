@@ -1,6 +1,7 @@
 /* SAGE Unlocked drop-in dll - TheeHorse 2026, GPL v3
+ * Modified for SageFramePacer in 2026. Only the four Steam builds are supported.
  * d3d9.dll for ra3, dinput8.dll for tw/kw. forwards to the real dll, hooks the game's entry
- * point and runs CnCFpsUnlocker.dll (same patches as the launcher) before the game starts.
+ * point and runs SageFramePacer.Runtime.dll before the game starts.
  *
  * build with 32-bit mingw gcc, see build.bat
  */
@@ -57,7 +58,7 @@ static const GUID IID_ICLRRuntimeInfo = {0xbd39d1d2, 0xba2f, 0x486a, {0x89, 0xb0
 static const GUID CLSID_CLRRuntimeHost = {0x90f1a06e, 0x7712, 0x4762, {0x86, 0xb5, 0x7a, 0x5e, 0xba, 0x6b, 0xdb, 0x02}};
 static const GUID IID_ICLRRuntimeHost = {0x90f1a06c, 0x7712, 0x4762, {0x86, 0xb5, 0x7a, 0x5e, 0xba, 0x6b, 0xdb, 0x02}};
 
-/* --- log: %TEMP%\RA3HighFps.log, and a copy next to the game (people look there first) --- */
+/* --- log: %TEMP%\SageFramePacer.log, and a copy next to the game (people look there first) --- */
 static void log_to(const WCHAR *path, const char *text, int append)
 {
     HANDLE f = CreateFileW(path, append ? FILE_APPEND_DATA : GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, 0,
@@ -71,9 +72,9 @@ static void log_to(const WCHAR *path, const char *text, int append)
 static void log_line(const char *text, int append)
 {
     WCHAR path[MAX_PATH];
-    if (GetTempPathW(MAX_PATH - 20, path)) { lstrcatW(path, L"RA3HighFps.log"); log_to(path, text, append); }
+    if (GetTempPathW(MAX_PATH - 20, path)) { lstrcatW(path, L"SageFramePacer.log"); log_to(path, text, append); }
     lstrcpyW(path, dll_dir);
-    lstrcatW(path, L"\\RA3HighFps.log");
+    lstrcatW(path, L"\\SageFramePacer.log");
     log_to(path, text, append);
 }
 
@@ -89,7 +90,7 @@ static char *put_hex(char *p, DWORD v)
 static void load_failed(const char *step, int dotnet)
 {
     char text[512];
-    lstrcpyA(text, "drop-in dll: couldn't run CnCFpsUnlocker.dll (");
+    lstrcpyA(text, "drop-in dll: couldn't run SageFramePacer.Runtime.dll (");
     lstrcatA(text, step);
     lstrcatA(text, "). The game runs without the fixes.\r\n");
     if (dotnet)
@@ -143,12 +144,9 @@ static void run_patches(void)
     Com *meta = 0, *info = 0, *host = 0;
     DWORD ret = 0;
 
-    /* started by RA3HighFps.exe (linux): it patched the game from outside already, nothing to do here
-       (and .net fails under proton, which would overwrite its log with an error) */
-    if (GetEnvironmentVariableW(L"CNCFPS_LAUNCHER", assembly, MAX_PATH)) return;
     lstrcpyW(assembly, dll_dir);
-    lstrcatW(assembly, L"\\CnCFpsUnlocker.dll");
-    if (GetFileAttributesW(assembly) == INVALID_FILE_ATTRIBUTES) { load_failed("CnCFpsUnlocker.dll isn't next to the game", 0); return; }
+    lstrcatW(assembly, L"\\SageFramePacer.Runtime.dll");
+    if (GetFileAttributesW(assembly) == INVALID_FILE_ATTRIBUTES) { load_failed("SageFramePacer.Runtime.dll isn't next to the game", 0); return; }
     mscoree = LoadLibraryW(L"mscoree.dll");
     if (!mscoree) { load_failed("no mscoree.dll", 1); return; }
     create = (CreateInstanceFn)GetProcAddress(mscoree, "CLRCreateInstance");
@@ -158,18 +156,18 @@ static void run_patches(void)
     if (((StartFn)host->vt[3])(host) < 0) { load_failed("couldn't start .NET", 1); return; }
     {
         /* the code says why: 80070002 file not found, 80131040 version mismatch, 80070057 bad type name (wine-mono
-           wants Namespace.Class), 80131604 an exception inside CnCFpsUnlocker.dll */
-        HRESULT hr = ((ExecFn)host->vt[11])(host, assembly, L"SAGEUnlocked.DllEntry", L"Run", dll_dir, &ret);
+           wants Namespace.Class), 80131604 an exception inside SageFramePacer.Runtime.dll */
+        HRESULT hr = ((ExecFn)host->vt[11])(host, assembly, L"SageFramePacer.DllEntry", L"Run", dll_dir, &ret);
         if (hr < 0)
         {
-            char step[64] = "couldn't call into CnCFpsUnlocker.dll, error 00000000";
+            char step[96] = "couldn't call into SageFramePacer.Runtime.dll, error 00000000";
             int k;
             for (k = 0; k < 8; k++) step[lstrlenA(step) - 1 - k] = "0123456789ABCDEF"[((DWORD)hr >> (k * 4)) & 15];
             load_failed(step, 1);
             return;
         }
     }
-    /* ret 1 = patched (CnCFpsUnlocker.dll wrote the log). from here on, note any crash */
+    /* ret 1 = patched (SageFramePacer.Runtime.dll wrote the log). from here on, note any crash */
     if (ret == 1) AddVectoredExceptionHandler(0, on_exception);
 }
 
@@ -193,14 +191,13 @@ static int is_game_process(void)
     WCHAR exe[MAX_PATH];
     int n = GetModuleFileNameW(0, exe, MAX_PATH);
     WCHAR *name = exe + n;
-    WIN32_FILE_ATTRIBUTE_DATA fa;
-    /* RA3_1.xx.game, cnc3game.dat, cnc3ep1.dat, bfme game.dat */
-    if (n > 5 && (lstrcmpiW(exe + n - 5, L".game") == 0 || lstrcmpiW(exe + n - 4, L".dat") == 0)) return 1;
-    /* the BFME All In One Launcher puts the whole game in place of lotrbfme2.exe / lotrbfme2ep1.exe (normally a
-       ~500 KB launcher that starts game.dat). only the big one is the game */
+    if (!n || n >= MAX_PATH) return 0;
     while (name > exe && name[-1] != L'\\') name--;
-    if (CompareStringW(LOCALE_INVARIANT, NORM_IGNORECASE, name, 8, L"lotrbfme", 8) != CSTR_EQUAL) return 0;
-    return GetFileAttributesExW(exe, GetFileExInfoStandard, &fa) && (fa.nFileSizeHigh || fa.nFileSizeLow > 4000000);
+#ifdef PROXY_D3D9
+    return !lstrcmpiW(name, L"ra3_1.13.game") || !lstrcmpiW(name, L"ra3ep1_1.1.game");
+#else
+    return !lstrcmpiW(name, L"cnc3game.dat") || !lstrcmpiW(name, L"cnc3ep1.dat");
+#endif
 }
 
 BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
@@ -214,7 +211,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         int i;
 
         DisableThreadLibraryCalls(inst);
-        GetModuleFileNameW(inst, dll_dir, MAX_PATH);
+        if (GetModuleFileNameW(inst, dll_dir, MAX_PATH) >= MAX_PATH - 32) { load_real(); return TRUE; }
         for (i = lstrlenW(dll_dir); i > 0 && dll_dir[i] != L'\\'; i--) {}
         dll_dir[i] = 0;
         load_real();

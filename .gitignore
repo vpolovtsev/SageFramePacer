@@ -1,4 +1,16 @@
-# Built binaries are published as GitHub Release assets, not committed.
+/build/
+/.vs/
 *.exe
+*.dll
 *.zip
-RA3HighFps.ini
+*.pdb
+*.ini
+*.log
+*.csv
+*.tmp
+*.user
+*.suo
+*.game
+*.dat
+*.big
+*.SkuDef

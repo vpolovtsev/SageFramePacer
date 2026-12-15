@@ -1,9 +1,7 @@
 // SAGE Unlocked - TheeHorse 2026
 // GPL v3 or later, see LICENSE. https://github.com/TheeHorse/SAGE-Unlocked
-//
-// CnCFpsUnlocker.dll: the actual fixes. d3d9.dll / dinput8.dll (dll/proxy.c) loads this inside the game
-// right before it starts, it reads SAGEUnlocked.ini and patches the game's own memory. nothing on disk
-// changes.
+// Modified for SageFramePacer in 2026. See docs/Timing.md.
+using SageFramePacer;
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -16,16 +14,15 @@ using System.Threading;
 
 static class Program
 {
-    public const string Version = "1.9.6";   // keep in step with installer/setup.iss
+    public const string Version = "0.1.0";
     const uint ImageBase = 0x400000;
 
     // called from inside the game (dll/proxy.c)
     internal static int InProcess(string dir)
     {
-        int r = Patch(IntPtr.Zero, Process.GetCurrentProcess().MainModule.FileName, dir, "drop-in DLL");
-        if (r == 1 && ReadIni(IniFile(dir), "crcdump") == "1") new Thread(() => CrcDump(dir)) { IsBackground = true }.Start();
+        int r = Patch(IntPtr.Zero, Process.GetCurrentProcess().MainModule.FileName, dir);
         // particle shaders
-        if (r == 1 && pfxShaderGame && patchFps > 30 && On("pfxshader"))
+        if (r == 1 && pfxShaderGame && patchFps > 30)
         {
             string err;
             try { err = D3DHook.Install(dir, PfxSlack(patchFps)); } catch (Exception e) { err = e.Message; }
@@ -62,212 +59,72 @@ static class Program
         return null;
     }
 
-    static void PatchClock(IntPtr proc, ClockSites c, uint fpsVa, uint at)
+    // The game already controls when the client clock should advance. Supply
+    // the measured step at that point, keeping pause and cutscenes in charge.
+    static void PatchClock(IntPtr proc, ClockSites c, uint deltaMs)
     {
-        uint rem = at, s1 = at + 0x10, s2 = at + 0x40;
-        Write(proc, rem, BitConverter.GetBytes(0u));
-        // eax = clock: eax += (rem + 1000) / fps, remainder back to rem
-        var a = new Asm(s1);
-        a.E(0x51, 0x52, 0x8B, 0xC8, 0xA1); a.D(rem); a.E(0x05); a.D(1000); a.E(0x33, 0xD2, 0xF7, 0x35); a.D(fpsVa);
-        a.E(0x89, 0x15); a.D(rem); a.E(0x03, 0xC1, 0x5A, 0x59, 0xC3);
-        Write(proc, s1, a.Done(0x30));
-        Write(proc, c.Add, new byte[] { 0xE8 }.Concat(BitConverter.GetBytes(s1 - (c.Add + 5))).Concat(new byte[] { 0x90 }).ToArray());
+        Write(proc, c.Add + 2, BitConverter.GetBytes(deltaMs));
+        // A slow frame's elapsed time is included above. Don't count skipped
+        // draws a second time through the fixed-duration catch-up multiplier.
         if (c.Cnc3)
-        {
-            // tw/kw catch-up for esi frames
-            var t = new Asm(s2);
-            t.E(0x52, 0x69, 0xC6); t.D(1000); t.E(0x03, 0x05); t.D(rem); t.E(0x33, 0xD2, 0xF7, 0x35); t.D(fpsVa);
-            t.E(0x89, 0x15); t.D(rem); t.E(0x5A, 0xC3);
-            Write(proc, s2, t.Done(0x30));
-            Write(proc, c.CatchUp, new byte[] { 0xE8 }.Concat(BitConverter.GetBytes(s2 - (c.CatchUp + 5))).Concat(Enumerable.Repeat((byte)0x90, 3)).ToArray());
-            return;
-        }
-        // catch-up for esi frames: ecx = (rem + 1000 * esi) / fps, eax = clock
-        var b = new Asm(s2);
-        b.E(0x52, 0x69, 0xC6); b.D(1000); b.E(0x03, 0x05); b.D(rem); b.E(0x33, 0xD2, 0xF7, 0x35); b.D(fpsVa);
-        b.E(0x89, 0x15); b.D(rem); b.E(0x8B, 0xC8, 0x5A, 0xA1); b.D(c.Clock); b.E(0xC3);
-        Write(proc, s2, b.Done(0x30));
-        Write(proc, c.CatchUp, new byte[] { 0xE8 }.Concat(BitConverter.GetBytes(s2 - (c.CatchUp + 5))).Concat(Enumerable.Repeat((byte)0x90, 9)).ToArray());
+            Write(proc, c.CatchUp, new byte[] { 0x33, 0xC0, 0x90, 0x90, 0x90 });
+        else
+            Write(proc, c.CatchUp, new byte[] { 0x33, 0xC9, 0x90, 0x90, 0x90, 0x90 });
     }
     static bool pfxShaderGame;   // the particle removal was found: ra3 / uprising / tw / kw
 
-    static uint realClockFn;   // set by PatchScheduler when the effects real clock is on
+    static FrameRuntime timing;
     static uint newTickFlag, modeCheckFn;   // batches: the "new tick?" flag and the engine function
-    static bool realclockOpt;
-    static int shadowMapOpt;   // shadowmap=4096 / 8192 / 16384
-    static float zoomInOpt = 1f;   // zoomin=0.25..1, 1 = off
-
-    // crcdump=1
-    static void CrcDump(string dir)
-    {
-        try
-        {
-            if (!CrcDumpSiteOk() || !CrcDumpKeepLite()) return;
-            AppendLog(dir, "crc dump on: if the game goes out of sync it writes DESYNC-Frame*.txt (everything in the CRC at that frame) next to the game exe\r\n");
-            while (true)
-            {
-                if (Marshal.ReadByte((IntPtr)CrcDumpFlag) == 0) Marshal.WriteByte((IntPtr)CrcDumpFlag, 1);
-                if (Marshal.ReadByte((IntPtr)CrcLiteFlag) != 0) Marshal.WriteByte((IntPtr)CrcLiteFlag, 0);   // every object, not 1 in 10
-                Thread.Sleep(1000);
-            }
-        }
-        catch { }
-    }
-
-    // ra3 1.12: the CRC send code tests the deep CRC byte right here (cmp byte [0xCE80EB],0)
-    const uint CrcDumpFlag = 0xCE80EB;
-    // stock CRCs only every 10th object
-    const uint CrcLiteFlag = 0xCB4634;
-    static bool CrcDumpSiteOk()
-    {
-        byte[] want = { 0x80, 0x3D, 0xEB, 0x80, 0xCE, 0x00, 0x00 }, have = new byte[7];
-        try { Marshal.Copy((IntPtr)0x539D7F, have, 0, 7); } catch { return false; }
-        return want.SequenceEqual(have);
-    }
-
-    // a normal CRC sets xfer flag 8
-    static bool CrcDumpKeepLite()
-    {
-        var patches = new[] {
-            new { at = 0x519D76u, want = new byte[] { 0x74, 0x05, 0x83, 0x4C, 0x24, 0x24, 0x08 }, put = new byte[] { 0x90, 0x90 } },
-            new { at = 0xB1EFE4u, want = new byte[] { 0x0F, 0x94, 0xC2, 0x8B, 0xCE, 0x52 }, put = new byte[] { 0xB2, 0x01, 0x90 } } };
-        foreach (var pt in patches)
-        {
-            var have = new byte[pt.want.Length];
-            try { Marshal.Copy((IntPtr)pt.at, have, 0, have.Length); } catch { return false; }
-            if (!pt.want.SequenceEqual(have)) return false;
-        }
-        foreach (var pt in patches) Write(IntPtr.Zero, pt.at, pt.put);
-        FlushCode(IntPtr.Zero);
-        return true;
-    }
 
     static void AppendLog(string dir, string text)
     {
-        try { File.AppendAllText(Path.Combine(Path.GetTempPath(), LogName), text); } catch { }
+
         try { File.AppendAllText(Path.Combine(dir, LogName), text); } catch { }
     }
 
-    // RA3HighFps.exe on linux
-    internal static int Launch(IntPtr proc, string exe, string dir)
+    static int Patch(IntPtr proc, string exe, string dir)
     {
-        return Patch(proc, exe, dir, "RA3HighFps.exe");
-    }
-
-    static int Patch(IntPtr proc, string exe, string dir, string how)
-    {
-        string ini = IniFile(dir);
-        byte[] img = null;
         try
         {
-            int fps = ReadIniFps(ini, 120);
-            if (fps < 30 || fps > 240 || fps % 15 != 0) fps = 120;
-            float zoom; if (!float.TryParse(ReadIni(ini, "zoom"), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out zoom) || zoom < 1f || zoom > 3f) zoom = 1f;
-            zoom = Math.Min(zoom, 1.5f);   // further out the ground/water stops drawing at the top
-            float zi; zoomInOpt = float.TryParse(ReadIni(ini, "zoomin"), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out zi) && zi >= 0.25f && zi < 1f ? zi : 1f;   // extra: min zoom
-            int hz = MonitorHz();
-            if (hz >= 30 && fps > hz / 15 * 15) fps = Math.Max(30, hz / 15 * 15);
-            img = MapImage(File.ReadAllBytes(exe));
-            skip = (ReadIni(ini, "skip") ?? "").ToLowerInvariant();
-            realclockOpt = ReadIni(ini, "realclock") == "1";   // effects on real time: opt-in until its crash is found
-            offscreenAnim = ReadIni(ini, "offscreenanim") == "1";
-            int sm; shadowMapOpt = int.TryParse(ReadIni(ini, "shadowmap"), out sm) && (sm == 4096 || sm == 8192 || sm == 16384) ? sm : 0;   // extra: shadow map size
-            // bfme2: same engine family, its own code shapes (cdq/idiv), so its own path
-            BfmeSites bfme = Scan(img, FrameMsSig).Count == 0 ? FindBfme(img) : null;
-            if (bfme != null)
-            {
-                if (BitConverter.ToUInt32(Read(proc, bfme.Fps[0], 4), 0) != BitConverter.ToUInt32(img, (int)(bfme.Fps[0] - ImageBase)))
-                    return 2;
-                ApplyPatchesBfme(proc, img, fps, bfme);
-                WriteLog(dir, DateTime.Now + "  SAGE Unlocked " + Version + ", " + how + ", fps=" + fps + (skip != "" ? ", skip=" + skip : "") + ", exe=" + Path.GetFileName(exe) +
-                    " (bfme2)\r\n" + found + "\r\n" + patched + "\r\n");
-                return 1;
-            }
-            // already patched
+            string ini = Path.Combine(dir, Game.Settings);
+            Game game = Game.ById(ReadIni(ini, "Game"));
+            int cap = FrameRate.Parse(ReadIni(ini, "FPS"));
+            byte[] bytes = File.ReadAllBytes(exe);
+            if (!game.Matches(exe, bytes) || Process.GetCurrentProcess().MainModule.BaseAddress.ToInt64() != ImageBase)
+                throw new NotSupportedException("Unsupported build of " + game.Title);
+            byte[] img = MapImage(bytes);
             uint render = FindRenderFps(img);
             List<uint> pacing = FindPacingSites(img, render, render - 4);
-            if (pacing.Count > 0 && BitConverter.ToUInt32(Read(proc, pacing[0], 4), 0) != BitConverter.ToUInt32(img, (int)(pacing[0] - ImageBase)))
-                return 2;
-            ApplyPatches(proc, img, fps, zoom, true, null, false);
-            WriteLog(dir, DateTime.Now + "  SAGE Unlocked " + Version + ", " + how + ", fps=" + fps + ", zoom=" + zoom + (zoomInOpt < 1f ? ", zoomin=" + zoomInOpt : "") +
-                (skip != "" ? ", skip=" + skip : "") + ", exe=" + Path.GetFileName(exe) + "\r\n" + found + "\r\n" + patched + "\r\n");
+            if (pacing.Count == 0 || pacing.Any(va => BitConverter.ToUInt32(Read(proc, va, 4), 0)
+                != BitConverter.ToUInt32(img, (int)(va - ImageBase))))
+                throw new InvalidOperationException("The game's timing has already been modified.");
+            timing = new FrameRuntime(cap, dir, ReadIni(ini, "Stats") == "1");
+            ApplyPatches(proc, img, timing.Units);
+            WriteLog(dir, DateTime.Now + "  SageFramePacer " + Version + "  " + game.Title + " " + game.Version +
+                "  FPS=" + FrameRate.Format(cap) + "\r\n" + found + "\r\n" + patched + "\r\n");
             return 1;
         }
         catch (Exception e)
         {
-            string report = "";
-            try { if (img != null) report = BuildReport(img, exe); } catch (Exception re) { report = "report failed: " + re.Message; }
-            WriteLog(dir, DateTime.Now + "  SAGE Unlocked " + Version + ", " + how + " failed: " + e + "\r\n\r\n" + report);
+            WriteLog(dir, DateTime.Now + "  SageFramePacer " + Version + " failed: " + e + "\r\n");
             return 0;
         }
     }
 
-    // %TEMP%\SAGEUnlocked.log
-    const string LogName = "SAGEUnlocked.log";
+    const string LogName = Game.Log;
     static void WriteLog(string dir, string text)
     {
-        try { File.WriteAllText(Path.Combine(Path.GetTempPath(), LogName), text); } catch { }
         try { File.WriteAllText(Path.Combine(dir, LogName), text); } catch { }
     }
 
-    // SAGEUnlocked.ini
-    static string IniFile(string dir)
-    {
-        string ini = Path.Combine(dir, "SAGEUnlocked.ini"), old = Path.Combine(dir, "RA3HighFps.ini");
-        return !File.Exists(ini) && File.Exists(old) ? old : ini;
-    }
+    static string found = "", patched = "";
 
-    // for unknown builds: exe info, sections, and the bytes around every render/logic fps read
-    static string BuildReport(byte[] img, string exe)
-    {
-        var sb = new StringBuilder();
-        int pe = BitConverter.ToInt32(img, 0x3C), n = BitConverter.ToUInt16(img, pe + 6), opt = pe + 24;
-        int secs = opt + BitConverter.ToUInt16(img, pe + 20);
-        sb.AppendFormat("exe {0}\r\nsize {1}  timestamp 0x{2:X8}  entry 0x{3:X}\r\n", exe, new FileInfo(exe).Length,
-            BitConverter.ToUInt32(img, pe + 8), BitConverter.ToUInt32(img, opt + 16));
-        for (int i = 0; i < n; i++)
-        {
-            int s = secs + i * 40;
-            sb.AppendFormat("section {0,-8} va 0x{1:X} vsize 0x{2:X} raw 0x{3:X} rawsize 0x{4:X}\r\n",
-                Encoding.ASCII.GetString(img, s, 8).TrimEnd('\0'), BitConverter.ToUInt32(img, s + 12),
-                BitConverter.ToUInt32(img, s + 8), BitConverter.ToUInt32(img, s + 20), BitConverter.ToUInt32(img, s + 16));
-        }
-        var hits = Scan(img, FrameMsSig);
-        sb.AppendFormat("limiter matches: {0}\r\n", hits.Count);
-        if (hits.Count != 1) return sb.ToString();
-        uint r = BitConverter.ToUInt32(img, hits[0] + 9), l = r - 4;
-        int ro = (int)(r - ImageBase);
-        sb.AppendFormat("render @0x{0:X} (file value {1}), logic @0x{2:X}\r\n",
-            r, ro >= 0 && ro + 4 <= img.Length ? BitConverter.ToInt32(img, ro).ToString() : "?", l);
-        int end = TextEnd(img);
-        foreach (uint target in new[] { r, l })
-        {
-            byte[] t = BitConverter.GetBytes(target);
-            int count = 0;
-            for (int i = 0x1010; i < end - 32 && count < 300; i++)
-            {
-                if (img[i] != t[0] || img[i + 1] != t[1] || img[i + 2] != t[2] || img[i + 3] != t[3]) continue;
-                sb.AppendFormat("{0} 0x{1:X}: {2} | {3}\r\n", target == r ? "R" : "L", ImageBase + (uint)i,
-                    Hex(img, i - 12, 12), Hex(img, i, 28));
-                count++;
-            }
-        }
-        return sb.ToString();
-    }
-
-    // ini skip=fades,interp,... turns single fixes off (for tracking down problems with mods)
-    static string skip = "", found = "", patched = "";
-    static bool offscreenAnim = false;   // ini offscreenanim=1
-    static bool On(string name) { return !skip.Split(',').Select(s => s.Trim()).Contains(name); }
-
-    // proc isn't used
-    static List<uint> ApplyPatches(IntPtr proc, byte[] img, int fps, float zoom, bool throttlePfx, string extra, bool ticks)
+    static void ApplyPatches(IntPtr proc, byte[] img, int fps)
     {
         newTickFlag = 0; modeCheckFn = 0;
         uint render = FindRenderFps(img);
         List<uint> sites = FindPacingSites(img, render, render - 4);
-        sites.AddRange(SelectSites(FindExtraSites(img, render, render - 4, sites), extra));
-        if (ticks) sites.AddRange(FindTickStores(img, render, render - 4));
+
         uint pfxSim, pfxSite = FindParticleSim(img, out pfxSim);
         uint modelStep = FindModelTransitionStep(img);
         List<uint> anim2d = FindAnim2DFrameReads(img);
@@ -276,15 +133,15 @@ static class Program
         uint limiter = FindLimiterRounding(img, out limiterRA3);
         uint scrollFunc, scrollSlot = FindScrollBySlot(img, out scrollFunc);
         List<uint> fades = FindFadeFrameReads(img);
-        uint netObject, zoomSite = FindZoomSite(img, out netObject);
+
         List<uint> interpWindow = FindInterpWindow(img);
         SchedSite schedSite = FindScheduler(img);
-        if (schedSite != null && On("ffwd")) FindFastForward(img, schedSite);
-        bool sched = schedSite != null && On("sched");   // skip=sched falls back to the plain fps redirect
+        if (schedSite != null) FindFastForward(img, schedSite);
+        bool sched = schedSite != null;  
         HeldCamera held = FindHeldCamera(img);
         Cnc3Fx fx = FindCnc3Fx(img, modelStep);
         TracerSites tracers = FindTracers(img);   // tw/kw
-        ShadowSites shadowSites = FindShadowMap(img);   // extra
+
         uint envUpdate = FindUnique(img, EnvUpdatePattern);   // tw/kw
         uint trailLock = FindTrailLock(img);
         SwaySite sway = FindSway(img);
@@ -297,7 +154,7 @@ static class Program
         List<uint> drawFade = FindDrawableFadeFps(img, render);
         List<uint> elapsed = FindElapsedSites(img);
         // the radar fade runs on the 30hz frame with the stock 30 fps hold
-        if (radarFade != null && On("radarfade")) fpsFrames.RemoveAll(a => a >= radarFade.Fn && a < radarFade.Fn + 0x80);
+        if (radarFade != null) fpsFrames.RemoveAll(a => a >= radarFade.Fn && a < radarFade.Fn + 0x80);
         Blinks blinks = FindBlinks(img);
         PulseSite pulse = FindPulse(img);
         GlowSite glow = FindGlow(img, pulse);
@@ -305,23 +162,25 @@ static class Program
         ClockSites clock = FindClockAdvance(img, render);
         TurretSite turretSite = FindTurretInterp(img);
         ToppleSite topple = FindTopple(img);
-        uint animGate = FindAnimGate(img);
+
         if (pfxSite == 0 && fx.PfxSite != 0) { pfxSite = fx.PfxSite; pfxSim = fx.PfxSim; }   // tw / kw
         // for the log: which fixes this exe has, so reports from unknown builds say what's missing
         var have = new[] {
             new { n = "sched", ok = schedSite != null }, new { n = "ffwd", ok = schedSite != null && schedSite.FfGlobal != 0 }, new { n = "scroll", ok = scrollSlot != 0 }, new { n = "camerakeys", ok = held != null },
             new { n = "interp", ok = interpWindow.Count > 0 }, new { n = "limiter", ok = limiter != 0 }, new { n = "construction", ok = unpack != 0 },
             new { n = "anim2d", ok = anim2d.Count > 0 }, new { n = "models", ok = modelStep != 0 }, new { n = "particles", ok = pfxSite != 0 },
-            new { n = "fades", ok = fades.Count > 0 || fx.Fades.Count > 0 }, new { n = "zoom", ok = zoomSite != 0 },
+            new { n = "fades", ok = fades.Count > 0 || fx.Fades.Count > 0 },
             new { n = "camsteps", ok = fx.CameraStep != 0 }, new { n = "fxframes", ok = fx.Frame5.Count > 0 }, new { n = "throb", ok = fx.Throb != 0 },
-            new { n = "shake", ok = fx.Shake != 0 }, new { n = "traillock", ok = trailLock != 0 }, new { n = "sway", ok = sway != null || sway3 != null }, new { n = "stream", ok = stream != 0 }, new { n = "audio", ok = audioSlot != 0 }, new { n = "floattext", ok = floatText != null }, new { n = "fpsframes", ok = fpsFrames.Count > 0 }, new { n = "blinks", ok = blinks.Sites.Count > 0 }, new { n = "tint", ok = blinks.Tint.Count > 0 }, new { n = "modeltimer", ok = blinks.TimerUpdate != 0 }, new { n = "glow", ok = glow != null }, new { n = "pfxcull", ok = pfxCull != null }, new { n = "clock", ok = clock != null }, new { n = "radarfade", ok = radarFade != null }, new { n = "drawfade", ok = drawFade.Count > 0 }, new { n = "fxdelays", ok = elapsed.Count > 0 }, new { n = "pulse", ok = pulse != null }, new { n = "turrets", ok = turretSite != null }, new { n = "topple", ok = topple != null }, new { n = "offscreenanim", ok = animGate != 0 }, new { n = "tracers", ok = tracers != null }, new { n = "shadowmap", ok = shadowSites != null }, new { n = "envgate", ok = envUpdate != 0 } };
+            new { n = "shake", ok = fx.Shake != 0 }, new { n = "traillock", ok = trailLock != 0 }, new { n = "sway", ok = sway != null || sway3 != null }, new { n = "stream", ok = stream != 0 }, new { n = "audio", ok = audioSlot != 0 }, new { n = "floattext", ok = floatText != null }, new { n = "fpsframes", ok = fpsFrames.Count > 0 }, new { n = "blinks", ok = blinks.Sites.Count > 0 }, new { n = "tint", ok = blinks.Tint.Count > 0 }, new { n = "modeltimer", ok = blinks.TimerUpdate != 0 }, new { n = "glow", ok = glow != null }, new { n = "pfxcull", ok = pfxCull != null }, new { n = "clock", ok = clock != null }, new { n = "radarfade", ok = radarFade != null }, new { n = "drawfade", ok = drawFade.Count > 0 }, new { n = "fxdelays", ok = elapsed.Count > 0 }, new { n = "pulse", ok = pulse != null }, new { n = "turrets", ok = turretSite != null }, new { n = "topple", ok = topple != null }, new { n = "tracers", ok = tracers != null }, new { n = "envgate", ok = envUpdate != 0 } };
         found = "found: " + string.Join(" ", have.Where(h => h.ok).Select(h => h.n)) + " | missing: " + string.Join(" ", have.Where(h => !h.ok).Select(h => h.n));
 
-        // +0 fps, +8 particle accum
+        if (!sched || limiter == 0 || clock == null || sites.Count == 0)
+            throw new InvalidOperationException("Missing required timing function. " + found);
         IntPtr mem = Alloc(proc, 0x2000);
         if (mem == IntPtr.Zero) throw new Exception("couldn't allocate patch memory");
         patchMem = (uint)mem; patchMemSize = 0x2000; memWrites.Clear(); memOverlaps.Clear();
         Write(proc, (uint)mem, BitConverter.GetBytes(fps));
+        timing.Attach(mem, (IntPtr)clock.Clock);
         if (sched)
         {
             // scheduler does the timing now
@@ -331,8 +190,8 @@ static class Program
             // only the dispatcher's read gets the stock ratio
             List<uint> modeCheck = ratio.Where(s => img[(int)(s - 1 - ImageBase)] == 0xA1 && (img[(int)(s - 2 - ImageBase)] == 0xCC || IsCallTarget(img, s - 1))).ToList();
             Write(proc, (uint)mem + 0x90, BitConverter.GetBytes(Math.Max(fps, 90)));
-            Write(proc, (uint)mem + 0x94, BitConverter.GetBytes(On("batches") ? 2 * logicFps : Math.Max(fps, 90)));
-            if (On("batches") && On("schedinterp") && On("newtick") && modeCheck.Count == 1 && img[(int)(modeCheck[0] - 1 - ImageBase)] == 0xA1)
+            Write(proc, (uint)mem + 0x94, BitConverter.GetBytes(2 * logicFps));
+            if (modeCheck.Count == 1 && img[(int)(modeCheck[0] - 1 - ImageBase)] == 0xA1)
             {
                 newTickFlag = (uint)mem + 0x1180;
                 var nt = new Asm((uint)mem + 0x1140);
@@ -348,50 +207,46 @@ static class Program
             Redirect(proc, sites.Except(ratio).ToList(), (uint)mem);
         }
         else Redirect(proc, sites, (uint)mem);
-        if (On("zoom") && zoom > 1f && zoomSite != 0) PatchZoom(proc, zoomSite, netObject, zoom, (uint)mem + 0x98, (uint)mem + 0x4A0);
-        if (On("zoomin") && zoomInOpt < 1f && zoomSite != 0 && ZoomMinOk(img, zoomSite)) PatchZoomIn(proc, zoomSite + 0x16, netObject, zoomInOpt, (uint)mem + 0x1840, (uint)mem + 0x1850);   // +1840h..+1880h
-        if (shadowMapOpt > 0 && shadowSites != null && On("shadowmap")) PatchShadowMap(proc, shadowSites, shadowMapOpt);   // extra
-        if (On("fades") && fades.Count > 0) PatchFadeFrameReads(proc, img, fades, (uint)mem, (uint)mem + 0x440);
-        if (On("scroll") && scrollSlot != 0 && fps > 30) PatchScrollBy(proc, scrollSlot, scrollFunc, fps, (uint)mem + 0x4F0, (uint)mem + 0x4F8, (uint)mem + 0x3C0);
-        if (On("interp") && interpWindow.Count > 0) PatchInterpWindow(proc, interpWindow, fps);
-        if (On("camerakeys") && held != null && fps > 30) PatchHeldCamera(proc, img, held, fps, (uint)mem + 0xC00, (uint)mem + 0xC40);
-        // drawn interp steps on the effect clock within a tick
-        uint frameClock = On("frameinterp") && On("clock") && clock != null && fps > 30 ? clock.Clock : 0;
-        if (sched) PatchScheduler(proc, img, schedSite, (uint)mem, (uint)mem, On("batches"), frameClock, fps);
-        if (On("limiter") && limiter != 0) PatchLimiterRounding(proc, limiter, limiterRA3, (uint)mem + 0x28, (uint)mem + 0x2C, (uint)mem + 0x280);
-        if (On("construction") && unpack != 0) PatchUnpack(proc, img, unpack, (uint)mem + 0x200, sched ? (uint)mem + 0x3C : 0, (uint)mem + 0x4E0);   // construction
-        if (On("anim2d") && anim2d.Count > 0) PatchAnim2D(proc, img, anim2d, (uint)mem, (uint)mem + 0x100);
+
+        if (fades.Count > 0) PatchFadeFrameReads(proc, img, fades, (uint)mem, (uint)mem + 0x440);
+        if (scrollSlot != 0 && fps > 30) PatchScrollBy(proc, scrollSlot, scrollFunc, fps, (uint)mem + 0x4F0, (uint)mem + 0x4F8, (uint)mem + 0x3C0);
+        if (interpWindow.Count > 0) PatchInterpWindow(proc, interpWindow, fps);
+        if (held != null && fps > 30) PatchHeldCamera(proc, img, held, fps, (uint)mem + 0xC00, (uint)mem + 0xC40);
+        PatchScheduler(proc, img, schedSite, (uint)mem, (uint)mem, true);
+        DisableWholeMsLimiter(proc, limiter, limiterRA3);
+        if (unpack != 0) PatchUnpack(proc, img, unpack, (uint)mem + 0x200, sched ? (uint)mem + 0x3C : 0, (uint)mem + 0x4E0);   // construction
+        if (anim2d.Count > 0) PatchAnim2D(proc, img, anim2d, (uint)mem, (uint)mem + 0x100);
         Write(proc, (uint)mem + 0x10, BitConverter.GetBytes(1f / fps));   // 1/fps: model, camera and laser steps
         // smooth tracers replace the 30hz tracer gate (the reset still gets the 30hz frame)
-        bool smoothTracers = tracers != null && fx.TracerUpdate == tracers.Gate && On("tracers") && On("fxframes") && fps > 30;
+        bool smoothTracers = tracers != null && fx.TracerUpdate == tracers.Gate && fps > 30;
         uint tracerGate = fx.TracerUpdate;
         if (smoothTracers) fx.TracerUpdate = 0;
         PatchCnc3Fx(proc, fx, fps, (uint)mem, (uint)mem + 0x10, (uint)mem + 0xD00, (uint)mem + 0xD40);
         fx.TracerUpdate = tracerGate;
         if (smoothTracers) PatchTracers(proc, tracers, fps, (uint)mem, (uint)mem + 0x1680);   // +1680h..+1710h
-        if (On("traillock") && trailLock != 0) PatchTrailLock(proc, trailLock, (uint)mem + 0xE00);
-        if (On("sway") && sway != null && fps > 30) PatchSway(proc, img, sway, (uint)mem, (uint)mem + 0xE40);
-        if (On("sway") && sway3 != null && fps > 30) PatchCnc3Sway(proc, img, sway3, (uint)mem, (uint)mem + 0x1300);
-        if (On("fpsframes") && fpsFrames.Count > 0 && fps > 30) Redirect(proc, fpsFrames, (uint)mem);
-        if (On("pulse") && pulse != null && fps > 30) PatchPulse(proc, pulse, (uint)mem, (uint)mem + 0xB20);
-        if (On("topple") && topple != null && fps > 30) PatchTopple(proc, topple, (uint)mem + 0xBA0);
-        if (On("offscreenanim") && offscreenAnim && animGate != 0 && fps > 30) Write(proc, animGate, new byte[] { 0xEB });   // jne -> jmp
-        if (On("turrets") && turretSite != null && sched && fps > 30) PatchTurretInterp(proc, img, turretSite, schedSite, (uint)mem + 0xB80, (uint)mem + 0xD48, On("batches"));
+        if (trailLock != 0) PatchTrailLock(proc, trailLock, (uint)mem + 0xE00);
+        if (sway != null && fps > 30) PatchSway(proc, img, sway, (uint)mem, (uint)mem + 0xE40);
+        if (sway3 != null && fps > 30) PatchCnc3Sway(proc, img, sway3, (uint)mem, (uint)mem + 0x1300);
+        if (fpsFrames.Count > 0 && fps > 30) Redirect(proc, fpsFrames, (uint)mem);
+        if (pulse != null && fps > 30) PatchPulse(proc, pulse, (uint)mem, (uint)mem + 0xB20);
+        if (topple != null && fps > 30) PatchTopple(proc, topple, (uint)mem + 0xBA0);
+
+        if (turretSite != null && sched && fps > 30) PatchTurretInterp(proc, img, turretSite, schedSite, (uint)mem + 0xB80, (uint)mem + 0xD48, true);
         if ((blinks.Sites.Count > 0 || blinks.Tint.Count > 0 || blinks.TimerUpdate != 0) && fps > 30) PatchBlinks(proc, blinks, (uint)mem, (uint)mem + 0xB00, (uint)mem + 0x1260);
-        if (On("stream") && stream != 0 && fps > 30) PatchStreamUpdate(proc, img, stream, (uint)mem, (uint)mem + 0x1100);
-        if (On("audio") && audioSlot != 0 && fps > 30) PatchAudioUpdate(proc, audioSlot, audioFn, fps, (uint)mem, (uint)mem + 0x11C0, (uint)mem + 0x1200);
-        if (On("floattext") && floatText != null && fps > 30) PatchFloatingText(proc, floatText, (uint)mem, (uint)mem + 0x1240);
-        if (On("drawfade") && drawFade.Count > 0 && fps > 30) Redirect(proc, drawFade, (uint)mem);
-        if (On("glow") && glow != null && fps > 30) PatchGlow(proc, img, glow, (uint)mem, (uint)mem + 0x1560);   // +1560h..+15C0h
-        if (On("fxdelays") && elapsed.Count > 0 && fps > 30) PatchElapsedSites(proc, img, elapsed, (uint)mem, (uint)mem + 0x1500);   // +1500h..+1560h
-        if (On("radarfade") && radarFade != null && fps > 30) PatchRadarFade(proc, radarFade, (uint)mem, (uint)mem + 0x14A0);   // +14A0h..+1500h
-        if (On("envgate") && envUpdate != 0 && fps > 30) { uint cl = FindClient(img); if (cl != 0) PatchEnvGate(proc, envUpdate, cl, (uint)mem, (uint)mem + 0x1800); }   // +1800h..+1840h
-        if (On("models") && modelStep != 0) Redirect(proc, new List<uint> { modelStep }, (uint)mem + 0x10);   // 1/fps instead of 1/30
-        if (On("particles") && throttlePfx && pfxSite != 0) ThrottleParticles(proc, pfxSite, pfxSim, (uint)mem, (uint)mem + 8, (uint)mem + 0x40);
-        clockFixed = On("clock") && clock != null && fps > 30;
-        if (clockFixed) PatchClock(proc, clock, (uint)mem, (uint)mem + 0x1600);   // +1600h..+1670h
+        if (stream != 0 && fps > 30) PatchStreamUpdate(proc, img, stream, (uint)mem, (uint)mem + 0x1100);
+        if (audioSlot != 0 && fps > 30) PatchAudioUpdate(proc, audioSlot, audioFn, fps, (uint)mem, (uint)mem + 0x11C0, (uint)mem + 0x1200);
+        if (floatText != null && fps > 30) PatchFloatingText(proc, floatText, (uint)mem, (uint)mem + 0x1240);
+        if (drawFade.Count > 0 && fps > 30) Redirect(proc, drawFade, (uint)mem);
+        if (glow != null && fps > 30) PatchGlow(proc, img, glow, (uint)mem, (uint)mem + 0x1560);   // +1560h..+15C0h
+        if (elapsed.Count > 0 && fps > 30) PatchElapsedSites(proc, img, elapsed, (uint)mem, (uint)mem + 0x1500);   // +1500h..+1560h
+        if (radarFade != null && fps > 30) PatchRadarFade(proc, radarFade, (uint)mem, (uint)mem + 0x14A0);   // +14A0h..+1500h
+        if (envUpdate != 0 && fps > 30) { uint cl = FindClient(img); if (cl != 0) PatchEnvGate(proc, envUpdate, cl, (uint)mem, (uint)mem + 0x1800); }   // +1800h..+1840h
+        if (modelStep != 0) Redirect(proc, new List<uint> { modelStep }, (uint)mem + 0x10);   // 1/fps instead of 1/30
+        if (pfxSite != 0) ThrottleParticles(proc, pfxSite, pfxSim, (uint)mem, (uint)mem + 8, (uint)mem + 0x40);
+        clockFixed = clock != null && fps > 30;
+        if (clockFixed) PatchClock(proc, clock, (uint)mem + FrameRuntime.DeltaMs);
         // pfxcull: the expired-particle removal reads the time minus the particle shader's slack
-        if (On("pfxcull") && pfxCull != null && fps > 30)
+        if (pfxCull != null && fps > 30)
         {
             uint stub = (uint)mem + 0x15C0;
             var s = new Asm(stub);
@@ -400,7 +255,7 @@ static class Program
             Write(proc, pfxCull.Site, new byte[] { 0xE8 }.Concat(BitConverter.GetBytes(stub - (pfxCull.Site + 5))).ToArray());   // call stub
         }
         patchFps = fps; pfxShaderGame = pfxCull != null;
-        if (realClockFn != 0) UseRealClock(proc, (uint)mem);
+
         FlushCode(proc);
 
         // where everything went, so a crash address in the log can be matched to a fix
@@ -408,7 +263,7 @@ static class Program
         patched = "patch memory 0x" + ((uint)mem).ToString("X") + "-0x" + ((uint)mem + patchMemSize - 1).ToString("X") +
             (memOverlaps.Count > 0 ? "\r\nPATCH MEMORY OVERLAP (please report): " + string.Join(", ", memOverlaps.Distinct()) : "") +
             "\r\nsites: fps " + hex(sites) + " | fades " + hex(fades) + " | anim2d " + hex(anim2d) + " | construction " + hex(new[] { unpack }) +
-            " | limiter " + hex(new[] { limiter }) + " | scroll " + hex(new[] { scrollSlot }) + " | zoom " + hex(new[] { zoomSite }) +
+            " | limiter " + hex(new[] { limiter }) + " | scroll " + hex(new[] { scrollSlot }) +
             " | interp " + hex(interpWindow) + " | models " + hex(new[] { modelStep }) + " | particles " + hex(new[] { pfxSite }) +
             (schedSite != null ? " | sched " + hex(new[] { schedSite.Advance, schedSite.Exit }) : "") +
             (modeCheckFn != 0 ? " | newtick " + hex(new[] { modeCheckFn }) : "") +
@@ -419,25 +274,19 @@ static class Program
             (stream != 0 ? " | stream " + hex(new[] { stream }) : "") +
             (audioSlot != 0 ? " | audio " + hex(new[] { audioSlot, audioFn }) : "") +
             (floatText != null ? " | floattext " + hex(new[] { floatText.Add, floatText.Update }) : "") +
-            (fpsFrames.Count > 0 ? " | fpsframes " + hex(fpsFrames) : "") + (radarFade != null ? " | radarfade " + hex(new[] { radarFade.Call, radarFade.Site }) : "") + (drawFade.Count > 0 ? " | drawfade " + hex(drawFade) : "") + (elapsed.Count > 0 ? " | fxdelays " + hex(elapsed) : "") + (glow != null ? " | glow " + hex(new[] { glow.Fn }) : "") + (pfxCull != null ? " | pfxcull " + hex(new[] { pfxCull.Site, pfxCull.Time }) : "") + (tracers != null ? " | tracers " + hex(new[] { tracers.Gate, tracers.Spawn, tracers.Step, tracers.Spacing, tracers.Bullet }) : "") + (envUpdate != 0 ? " | envgate " + hex(new[] { envUpdate }) : "") + (shadowSites != null ? " | shadowmap " + hex(new[] { shadowSites.Setter, shadowSites.Update }) + (shadowMapOpt > 0 ? " = " + shadowMapOpt : " (off)") : "") +
+            (fpsFrames.Count > 0 ? " | fpsframes " + hex(fpsFrames) : "") + (radarFade != null ? " | radarfade " + hex(new[] { radarFade.Call, radarFade.Site }) : "") + (drawFade.Count > 0 ? " | drawfade " + hex(drawFade) : "") + (elapsed.Count > 0 ? " | fxdelays " + hex(elapsed) : "") + (glow != null ? " | glow " + hex(new[] { glow.Fn }) : "") + (pfxCull != null ? " | pfxcull " + hex(new[] { pfxCull.Site, pfxCull.Time }) : "") + (tracers != null ? " | tracers " + hex(new[] { tracers.Gate, tracers.Spawn, tracers.Step, tracers.Spacing, tracers.Bullet }) : "") + (envUpdate != 0 ? " | envgate " + hex(new[] { envUpdate }) : "") +
             (blinks.Sites.Count > 0 ? " | blinks " + hex(blinks.Sites) : "") +
             (blinks.Tint.Count > 0 ? " | tint " + hex(blinks.Tint.Concat(new[] { blinks.TintInstall9 }).Concat(blinks.TintLen)) : "") +
             (blinks.TimerUpdate != 0 ? " | modeltimer " + hex(new[] { blinks.TimerInit, blinks.TimerUpdate }) : "") +
             (pulse != null ? " | pulse " + hex(new[] { pulse.Call, pulse.Sine }) : "") +
             (turretSite != null ? " | turrets " + hex(new[] { turretSite.Site }) : "") +
             (topple != null ? " | topple " + hex(new[] { topple.Hook }) : "") +
-            (animGate != 0 ? " | offscreenanim " + hex(new[] { animGate }) : "") +
+
             " | fx " + hex(fx.Frame5.Concat(new[] { fx.TracerUpdate, fx.CameraStep, fx.LaserStep, fx.Throb, fx.Shake })) +
             (fx.Fades.Count > 0 ? " | cnc3 fades " + hex(fx.Fades.Concat(new[] { fx.PulseSet, fx.PulseUpdate })) : "");
-        return sites;
+
     }
 
-
-    static string Hex(byte[] b, int off, int n)
-    {
-        if (b == null) return "(unreadable)";
-        return string.Join(" ", b.Skip(off).Take(n).Select(x => x.ToString("X2")));
-    }
 
     static void Redirect(IntPtr proc, List<uint> operands, uint target)
     {
@@ -453,34 +302,6 @@ static class Program
     }
 
 
-    static int MonitorHz()
-    {
-        var dm = new DEVMODE { dmSize = (short)Marshal.SizeOf(typeof(DEVMODE)) };
-        return EnumDisplaySettings(null, -1, ref dm) && dm.dmDisplayFrequency > 1 ? dm.dmDisplayFrequency : 60;
-    }
-
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-    struct DEVMODE
-    {
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmDeviceName;
-        public short dmSpecVersion, dmDriverVersion, dmSize, dmDriverExtra;
-        public int dmFields, dmPositionX, dmPositionY, dmDisplayOrientation, dmDisplayFixedOutput;
-        public short dmColor, dmDuplex, dmYResolution, dmTTOption, dmCollate;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmFormName;
-        public short dmLogPixels;
-        public int dmBitsPerPel, dmPelsWidth, dmPelsHeight, dmDisplayFlags, dmDisplayFrequency;
-        public int dmICMMethod, dmICMIntent, dmMediaType, dmDitherType, dmReserved1, dmReserved2, dmPanningWidth, dmPanningHeight;
-    }
-
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    static extern bool EnumDisplaySettings(string device, int mode, ref DEVMODE dm);
-
-    static int ReadIniFps(string ini, int fallback)
-    {
-        string v = ReadIni(ini, "fps");
-        int n;
-        return v != null && int.TryParse(v, out n) ? n : fallback;
-    }
 
     static string ReadIni(string ini, string key)
     {
@@ -586,69 +407,7 @@ static class Program
     }
 
     // all the other render_fps reads
-    static List<uint> FindExtraSites(byte[] img, uint r, uint l, List<uint> pacing)
-    {
-        int end = TextEnd(img);
-        byte[] R = BitConverter.GetBytes(r), L = BitConverter.GetBytes(l);
-        Func<int, byte[], bool> at = (i, b) => img[i] == b[0] && img[i + 1] == b[1] && img[i + 2] == b[2] && img[i + 3] == b[3];
-        var twoByte = new[] { "8B05", "8B0D", "8B15", "8B1D", "8B35", "8B3D", "DB05", "0FAF05", "0FAF0D", "0FAF15", "3B05", "3B0D", "3B15" };
-        var list = new List<uint>();
-        for (int i = 0x1003; i < end - 32; i++)
-        {
-            if (!at(i, R)) continue;
-            uint va = ImageBase + (uint)i;
-            if (pacing.Contains(va) || pacing.Contains(va - 6) || pacing.Contains(va + 6)) continue;
-            string p2 = img[i - 2].ToString("X2") + img[i - 1].ToString("X2");
-            string p3 = img[i - 3].ToString("X2") + p2;
-            if (!(img[i - 1] == 0xA1 || twoByte.Contains(p2) || twoByte.Contains(p3))) continue;
-            if (img[i + 4] == 0xD1 && img[i + 5] >= 0xE8 && img[i + 5] <= 0xEF) continue;          // fps/2 = logic rate
-            bool divL = false;
-            for (int k = i + 4; k < i + 10; k++)
-                if (img[k] == 0xF7 && (img[k + 1] == 0x35 || img[k + 1] == 0x3D) && at(k + 2, L)) divL = true;
-            if (divL) continue;                                                                    // fps / logic
-            if (p3.StartsWith("0FAF") && img[i - 8] == 0xE8) continue;                             // call getTime / imul [fps]
-            // time unit init (... fmul)
-            int s = img[i - 1] == 0xA1 ? i : (p2 == "DB05" ? i - 6 : -1);
-            if (s > 0 && img[s - 2] == 0x51 && img[s - 1] == 0xA1 && img[s + 4] == 0xDB && img[s + 14] == 0xD8
-                && img[s + 20] == 0xD8 && img[s + 21] == 0x0D) continue;
-            list.Add(va);
-        }
-        return list;
-    }
 
-    // cached copies of frames-per-tick (fps/logic stored into an object). experimental, ticks=on
-    static List<uint> FindTickStores(byte[] img, uint r, uint l)
-    {
-        int end = TextEnd(img);
-        byte[] R = BitConverter.GetBytes(r), L = BitConverter.GetBytes(l);
-        Func<int, byte[], bool> at = (i, b) => img[i] == b[0] && img[i + 1] == b[1] && img[i + 2] == b[2] && img[i + 3] == b[3];
-        var list = new List<uint>();
-        for (int i = 0x1001; i < end - 32; i++)
-        {
-            if (img[i - 1] != 0xA1 || !at(i, R) || img[i + 4] != 0x33 || img[i + 5] != 0xD2 || img[i + 6] != 0xF7 || img[i + 7] != 0x35 || !at(i + 8, L)) continue;
-            for (int k = i + 12; k < i + 22; k++)
-                if (img[k] == 0x89 && (img[k + 1] & 0xC0) == 0x40 && (img[k + 1] & 0x38) == 0x00)   // mov [reg+disp8],eax
-                { list.Add(ImageBase + (uint)i); break; }
-        }
-        return list;
-    }
-
-    // "all", "none" or "0-20,25"
-    static List<uint> SelectSites(List<uint> all, string spec)
-    {
-        if (spec == null || spec == "none") return new List<uint>();
-        if (spec == "all") return all;
-        var pick = new List<uint>();
-        foreach (string part in spec.Split(','))
-        {
-            string[] ab = part.Split('-');
-            int a = int.Parse(ab[0]), b = ab.Length > 1 ? int.Parse(ab[1]) : a;
-            for (int k = a; k <= b && k < all.Count; k++) pick.Add(all[k]);
-        }
-        return pick;
-    }
-
-    // model transitions add 1/30 per drawn frame
     static uint FindModelTransitionStep(byte[] img)
     {
         int end = TextEnd(img);
@@ -751,36 +510,13 @@ static class Program
         return m != 0 ? m + 45 : 0;
     }
 
-    static void PatchLimiterRounding(IntPtr proc, uint site, bool ra3Style, uint accVa, uint tmpVa, uint stubVa)
+    // The scheduler now waits on the QPC deadline. Keep the game's FPU
+    // stack balanced and pass a zero additional wait to its integer limiter.
+    static void DisableWholeMsLimiter(IntPtr proc, uint site, bool ra3Style)
     {
-        Func<uint, byte[]> u = BitConverter.GetBytes;
-        var s = new List<byte> { 0xD8, 0x05 }; s.AddRange(u(accVa));               // fadd [acc]
-        if (ra3Style)
-        {
-            // already in truncate mode here
-            s.AddRange(new byte[] { 0xD9, 0xC0, 0xDB, 0x1D }); s.AddRange(u(tmpVa)); // fld st0 / fistp [tmp]
-        }
-        else
-        {
-            s.AddRange(new byte[] { 0x83, 0xEC, 0x04, 0xD9, 0x3C, 0x24, 0x66, 0x8B, 0x04, 0x24, 0x66, 0x0D, 0x00, 0x0C,
-                                    0x66, 0x89, 0x44, 0x24, 0x02, 0xD9, 0x6C, 0x24, 0x02 });  // set truncate mode
-            s.AddRange(new byte[] { 0xD9, 0xC0, 0xDB, 0x1D }); s.AddRange(u(tmpVa)); // fld st0 / fistp [tmp]
-            s.AddRange(new byte[] { 0xD9, 0x2C, 0x24, 0x83, 0xC4, 0x04 });          // restore mode
-        }
-        s.AddRange(new byte[] { 0xDA, 0x25 }); s.AddRange(u(tmpVa));               // fisub [tmp]
-        s.AddRange(new byte[] { 0xD9, 0x1D }); s.AddRange(u(accVa));               // fstp [acc]
-        if (ra3Style) { s.AddRange(new byte[] { 0x8B, 0x35 }); s.AddRange(u(tmpVa)); }   // mov esi,[tmp]
-        else { s.Add(0xA1); s.AddRange(u(tmpVa)); }                                        // mov eax,[tmp]
-        s.Add(0xC3);
-        Write(proc, stubVa, s.ToArray());
-
-        var p = new List<byte> { 0xE8 }; p.AddRange(u(stubVa - (site + 5)));
-        if (ra3Style) p.AddRange(new byte[] { 0x90, 0x90, 0x90 });
-        uint old;
-        if (!Protect(proc, (IntPtr)site, (UIntPtr)p.Count, PAGE_EXECUTE_READWRITE, out old))
-            throw new Exception("couldn't unprotect game memory");
-        Write(proc, site, p.ToArray());
-        Protect(proc, (IntPtr)site, (UIntPtr)p.Count, old, out old);
+        Write(proc, site, ra3Style
+            ? new byte[] { 0xDD, 0xD8, 0x33, 0xF6, 0x90, 0x90, 0x90, 0x90 }
+            : new byte[] { 0xDD, 0xD8, 0x33, 0xC0, 0x90 });
     }
 
     // fades
@@ -1152,9 +888,9 @@ static class Program
     static void PatchCnc3Fx(IntPtr proc, Cnc3Fx fx, int fps, uint fpsVa, uint stepVa, uint stubVa, uint dataVa)
     {
         Func<uint, byte[]> u = BitConverter.GetBytes;
-        if (fx.CameraStep != 0 && On("camsteps")) Redirect(proc, new List<uint> { fx.CameraStep, fx.LaserStep }, stepVa);
-        bool fades = fx.Fades.Count > 0 && On("fades"), pulse = fx.PulseSet != 0 && On("fades");
-        if ((fx.Frame5.Count > 0 || fx.TracerUpdate != 0) && On("fxframes") || fades || pulse)
+        if (fx.CameraStep != 0) Redirect(proc, new List<uint> { fx.CameraStep, fx.LaserStep }, stepVa);
+        bool fades = fx.Fades.Count > 0, pulse = fx.PulseSet != 0;
+        if ((fx.Frame5.Count > 0 || fx.TracerUpdate != 0) || fades || pulse)
         {
             var s = new List<byte> { 0x8B, 0x01, 0xFF, 0x50, 0x78, 0x6B, 0xC0, 0x1E };   // mov eax,[ecx] / call [eax+78h] / imul eax,30
             s.AddRange(new byte[] { 0x8B, 0x15 }); s.AddRange(u(fpsVa));                // mov edx,[fps]
@@ -1163,7 +899,7 @@ static class Program
             Write(proc, stubVa, s.ToArray());
             // mov eax,[ecx] / call [eax+78h] (5 bytes) -> call stub
             var five = new List<uint>();
-            if (On("fxframes")) five.AddRange(fx.Frame5);
+            five.AddRange(fx.Frame5);
             if (fades) five.AddRange(fx.Fades);
             if (pulse) five.Add(fx.PulseSet);
             foreach (uint site in five)
@@ -1172,7 +908,7 @@ static class Program
                 Write(proc, site, p.ToArray());
             }
             // mov eax,[ecx] / push edi / call [eax+78h] (6 bytes) -> push edi / call stub
-            if (fx.TracerUpdate != 0 && On("fxframes"))
+            if (fx.TracerUpdate != 0)
             {
                 var p = new List<byte> { 0x57, 0xE8 }; p.AddRange(u(stubVa - (fx.TracerUpdate + 6)));
                 Write(proc, fx.TracerUpdate, p.ToArray());
@@ -1185,12 +921,12 @@ static class Program
                 Write(proc, fx.PulseUpdate + 16, new byte[] { 0x90 });
             }
         }
-        if (fx.Throb != 0 && On("throb"))
+        if (fx.Throb != 0)
         {
             Write(proc, dataVa, BitConverter.GetBytes(fps / 1000f));   // frames per ms at this fps
             Redirect(proc, new List<uint> { fx.Throb }, dataVa);
         }
-        if (fx.Shake != 0 && On("shake"))
+        if (fx.Shake != 0)
         {
             Write(proc, dataVa + 4, BitConverter.GetBytes((float)Math.Pow(0.75, 30.0 / fps)));   // same decay per second
             Redirect(proc, new List<uint> { fx.Shake }, dataVa + 4);
@@ -1206,6 +942,7 @@ static class Program
             // z = m*z +/- c per frame
             byte[] code = img.Skip((int)(zooms[i].Fn - ImageBase)).Take(h.Len).ToArray();
             double m = FloatAt(img, BitConverter.ToUInt32(code, h.MOff)), c = FloatAt(img, BitConverter.ToUInt32(code, h.COff));
+            timing.SetZoom(i, m, c);
             double m2 = Math.Pow(m, k), c2 = c * (1 - m2) / (1 - m);
             uint mVa = dataVa + (uint)(i * 8), cVa = mVa + 4, stub = stubVa + (uint)(i * 0x40);
             Write(proc, mVa, BitConverter.GetBytes((float)m2));
@@ -1234,6 +971,7 @@ static class Program
         }
         uint rotOperand = h.Rotate + 0x14;
         float rot = FloatAt(img, BitConverter.ToUInt32(img, (int)(rotOperand - ImageBase)));
+        timing.Rotation = rot;
         Write(proc, dataVa + 0x10, BitConverter.GetBytes((float)(rot * k)));
         Redirect(proc, new List<uint> { rotOperand }, dataVa + 0x10);
     }
@@ -1264,7 +1002,7 @@ static class Program
 
     static void PatchInterpWindow(IntPtr proc, List<uint> sites, int fps)
     {
-        byte frames = (byte)Math.Min(127, Math.Max(6, fps / 15 + 2));
+        byte frames = (byte)Math.Min(127, Math.Max(6, (timing.WindowRate + 14) / 15 + 2));
         foreach (uint s in sites)
         {
             uint old;
@@ -1372,10 +1110,10 @@ static class Program
         s.FfGlobal = hits[0].Item1; s.FfOff = hits[0].Item2;
     }
 
-    static void PatchScheduler(IntPtr proc, byte[] img, SchedSite site, uint fpsVa, uint mem, bool batches = false, uint frameClock = 0, int fps = 0)
+    static void PatchScheduler(IntPtr proc, byte[] img, SchedSite site, uint fpsVa, uint mem, bool batches)
     {
         Func<uint, byte[]> u = BitConverter.GetBytes;
-        uint eng = mem + 0x3C, r = mem + 0x38, now3 = mem + 0x80, t0 = mem + 0x84, pend = mem + 0x88, k200 = mem + 0x8C;
+        uint eng = mem + 0x3C, now3 = mem + 0x80, t0 = mem + 0x84, pend = mem + 0x88, k200 = mem + 0x8C;
         uint stubA = mem + 0x800, stubB = mem + 0xA00, table = mem + 0xB0, tickFrame = mem + 0xC8, prevNow = mem + 0xCC, prevA = mem + 0xD0;
         // phase k is due once
         int T = site.Tick * 99 / 100;
@@ -1400,11 +1138,11 @@ static class Program
         a.E(0x89, 0x35); a.D(eng);                                   // mov [engine],esi
         if (newTickFlag != 0) { a.E(0xC6, 0x05); a.D(newTickFlag); a.E(0x00); }   // mov byte [newtick],0: a new engine update
         a.E(0x50, 0x52, 0x51);                                       // push eax / push edx / push ecx
+        a.Rel(0xE8, timing.FrameCallback); a.E(0xA3); a.D(now3);   // current time in thirds of a millisecond
         // replay fast forward
         if (site.FfGlobal != 0) { a.E(0xA1); a.D(site.FfGlobal); a.E(0x85, 0xC0); a.J(0x74, "noff"); a.E(0x80, 0xB8); a.D(site.FfOff); a.E(0x00); a.J(0x75, "pass"); a.L("noff"); }
-        a.E(0xA1); a.D(fpsVa); a.E(0x33, 0xD2, 0xB9, 0x0F, 0, 0, 0, 0xF7, 0xF1); a.E(0xA3); a.D(r);   // r = fps / 15
-        a.Rel(0xE8, site.TimeFn);                                   // eax = ms (timeGetTime)
-        a.E(0x8D, 0x04, 0x40); a.E(0xA3); a.D(now3);                 // now3 = ms * 3
+        a.E(0x8B, 0x4E, ph);  // the managed call may have clobbered ecx
+        a.E(0xA1); a.D(now3);
         a.E(0x83, 0x3D); a.D(t0); a.E(0x00); a.J(0x75, "have");     // first run
         a.E(0xA3); a.D(t0);
         a.L("have");
@@ -1456,22 +1194,6 @@ static class Program
         a.E(0x59, 0x5A, 0x58, 0x8B, 0x4E, ph, 0x83, 0xF9, 0x06, 0xC3);
         Write(proc, stubA, a.Done(0x200));
 
-        // real clock for effects
-        realClockFn = 0;
-        if (realclockOpt && On("realclock") && site.TimeFn != 0)
-        {
-            uint fn = mem + 0x1080, rbase = mem + 0x1040;
-            var rc = new Asm(fn);
-            rc.E(0x51, 0x52); rc.Rel(0xE8, site.TimeFn);                          // push ecx / push edx / eax = ms
-            rc.E(0x8B, 0x0D); rc.D(rbase); rc.E(0x85, 0xC9); rc.J(0x75, "have");    // first call: base = now
-            rc.E(0xA3); rc.D(rbase); rc.E(0x8B, 0xC8);
-            rc.L("have");
-            rc.E(0x2B, 0xC1, 0xF7, 0x25); rc.D(fpsVa);                           // eax -= base / edx:eax = eax * fps
-            rc.E(0xB9); rc.D(1000); rc.E(0xF7, 0xF1);                              // / 1000
-            rc.E(0x5A, 0x59, 0xC3);
-            Write(proc, fn, rc.Done(0x40));
-            realClockFn = fn;
-        }
 
         // stub B: replaces mov ecx,[global] at the exit
         var b = new Asm(stubB);
@@ -1484,31 +1206,10 @@ static class Program
             b.L("chk");
             b.E(0x83, 0x7E, ph, 0x03); b.J(0x75, "nonew");
             b.E(0xC6, 0x05); b.D(newTickFlag); b.E(0x01);
+            b.E(0xFF, 0x05); b.D(mem + FrameRuntime.TickCount);
             b.L("nonew");
         }
-        if (frameClock != 0 && fps > 0)
-        {
-            // #30: now3 is read when the frame starts
-            uint lastT0 = mem + 0x1770, ibase = mem + 0x1774, w0 = mem + 0x1778, r0 = mem + 0x177C, rem = mem + 0x1600;   // rem: PatchClock
-            uint fi = mem + 0x1780;
-            var f = new Asm(fi);
-            f.E(0xA1); f.D(now3); f.E(0xA3); f.D(prevNow);                   // prevNow = now3 (kept up to date)
-            f.E(0xA1); f.D(t0); f.E(0x3B, 0x05); f.D(lastT0); f.J(0x74, "same");
-            f.E(0xA3); f.D(lastT0);                                          // a tick started: lastT0 = t0
-            f.E(0xA1); f.D(now3); f.E(0x2B, 0x05); f.D(t0); f.E(0xA3); f.D(ibase);   // base = now3 - t0
-            f.E(0xA1); f.D(frameClock); f.E(0xA3); f.D(w0);                  // w0 = clock
-            f.E(0xA1); f.D(rem); f.E(0xA3); f.D(r0);                         // r0 = remainder
-            f.L("same");
-            f.E(0xA1); f.D(frameClock); f.E(0x2B, 0x05); f.D(w0);            // eax = ms since the tick's first frame
-            f.E(0x69, 0xC0); f.D((uint)fps);                                 // * fps
-            f.E(0x03, 0x05); f.D(rem); f.E(0x2B, 0x05); f.D(r0);             // + remainder change = elapsed in 1/fps ms
-            f.E(0x8D, 0x04, 0x40, 0x33, 0xD2, 0xB9); f.D((uint)fps); f.E(0xF7, 0xF1);   // * 3 / fps = 1/3 ms (edx, ecx: stub B saved them)
-            f.E(0x03, 0x05); f.D(ibase);                                     // + base
-            f.E(0x05); f.D((uint)(3000 / fps)); f.E(0xC3);                   // + one frame (1/3 ms) / ret
-            Write(proc, fi, f.Done(0x80));                                   // +1780h..+1800h
-            b.Rel(0xE8, fi);
-        }
-        else
+
         {
             b.E(0xA1); b.D(now3); b.E(0x8B, 0xD0, 0x2B, 0x15); b.D(prevNow);   // edx = frame length
             b.E(0xA3); b.D(prevNow);
@@ -1534,7 +1235,7 @@ static class Program
 
         // skip=schedinterp
         var hooks = new List<Tuple<uint, uint>> { Tuple.Create(site.Advance, stubA) };
-        if (On("schedinterp")) hooks.Add(Tuple.Create(site.Exit, stubB));
+        hooks.Add(Tuple.Create(site.Exit, stubB));
         foreach (var s in hooks)
         {
             var p = new List<byte> { 0xE8 }; p.AddRange(u(s.Item2 - (s.Item1 + 5))); p.Add(0x90);
@@ -1719,15 +1420,7 @@ static class Program
 
     static void PatchAudioUpdate(IntPtr proc, uint slot, uint fn, int fps, uint fpsVa, uint accVa, uint stubVa)
     {
-        // acc += 30; if (acc >= fps) { acc -= fps; jmp update } else return 0
-        Write(proc, accVa, BitConverter.GetBytes(fps - 30));   // first call runs it
-        var s = new Asm(stubVa);
-        s.E(0xA1); s.D(accVa); s.E(0x83, 0xC0, 0x1E);              // mov eax,[acc] / add eax,30
-        s.E(0x3B, 0x05); s.D(fpsVa); s.J(0x7C, "skip");            // cmp eax,[fps] / jl skip
-        s.E(0x2B, 0x05); s.D(fpsVa); s.E(0xA3); s.D(accVa);        // sub eax,[fps] / mov [acc],eax
-        s.Rel(0xE9, fn);                                           // jmp update
-        s.L("skip"); s.E(0xA3); s.D(accVa); s.E(0x33, 0xC0, 0xC3); // mov [acc],eax / xor eax,eax / ret
-        Write(proc, stubVa, s.Done(0x40));
+        Write(proc, stubVa, VisualGate(stubVa, fn, accVa, fpsVa + FrameRuntime.Step30));
         Write(proc, slot, BitConverter.GetBytes(stubVa));
     }
 
@@ -1940,19 +1633,18 @@ static class Program
         var s = new Asm(stubVa);
         s.E(0x8B, 0x01, 0xFF, 0x50, b.Slot, 0x6B, 0xC0, 0x1E, 0x33, 0xD2, 0xF7, 0x35); s.D(fpsVa); s.E(0xC3);
         Write(proc, stubVa, s.Done(0x20));
-        foreach (uint site in On("blinks") ? b.Sites : new List<uint>())
+        foreach (uint site in b.Sites)
         {
             var p = new List<byte> { 0xE8 }; p.AddRange(BitConverter.GetBytes(stubVa - (site + 5)));
             while (p.Count < b.Len) p.Add(0x90);
             Write(proc, site, p.ToArray());
         }
-        if (On("modeltimer") && b.TimerUpdate != 0)
+        if (b.TimerUpdate != 0)
         {
             Write(proc, b.TimerUpdate, new byte[] { 0xE8 }.Concat(BitConverter.GetBytes(stubVa - (b.TimerUpdate + 5))).ToArray());
             // mov eax,[ecx] / add esp,10h / call [eax+78h] -> add esp,10h / call stub
             Write(proc, b.TimerInit, new byte[] { 0x83, 0xC4, 0x10, 0xE8 }.Concat(BitConverter.GetBytes(stubVa - (b.TimerInit + 8))).ToArray());
         }
-        if (On("tint"))
         {
             foreach (uint site in b.Tint)
             {
@@ -1964,7 +1656,7 @@ static class Program
             if (b.TintInstall9 != 0)
                 Write(proc, b.TintInstall9, new byte[] { 0x56, 0x57, 0xE8 }.Concat(BitConverter.GetBytes(stubVa - (b.TintInstall9 + 7))).Concat(new byte[] { 0x90, 0x90 }).ToArray());
             // callers that size the envelope with the fps float read 30.0 (#28)
-            if (On("tintlen") && b.TintLen.Count > 0)
+            if (b.TintLen.Count > 0)
             {
                 Write(proc, thirtyVa, BitConverter.GetBytes(30f));
                 Redirect(proc, b.TintLen, thirtyVa);
@@ -2487,182 +2179,6 @@ static class Program
         Write(proc, s.Guard, p.ToArray());
     }
 
-    // ---- bfme2 ---- render 30 / logic 5 next to each other like c&c3
-    static readonly int[] BfmeFrameMsSig = { 0xB8, 0xE8, 0x03, 0x00, 0x00, 0x99, 0xF7, 0x3D, -1, -1, -1, -1, 0xA3 };
-    // call [timeGetTime] / fild [esi+0Ch] / mov edi,eax / fmul [netscale] / fdivr [1000.0]
-    const string BfmeLimiterPattern = "FF 15 ?? ?? ?? ?? DB 46 0C 8B F8 D8 0D ?? ?? ?? ?? D8 3D ?? ?? ?? ?? E8";
-    // per-frame update
-    const string BfmeAdvancePattern = "8B 4E ?? 83 F9 06 75 ?? 80 7E ?? 00 74 ?? A1";
-    // its interp: [ecx+interp] = [ecx+phase] / [ecx+framesPerTick], clamped 0..1
-    const string BfmeInterpPattern = "F3 0F 2A 49 ?? F3 0F 2A 41 ?? F3 0F 5E C1 0F 57 C9 0F 2F C8 F3 0F 11 41";
-    // exit of the per-frame update
-    const string BfmeExitPattern = "8B 0D ?? ?? ?? ?? 8B 01 FF 90 ?? 00 00 00 5F 5E 5B C9 C3";
-    // dispatch(phase): mov edx,[esi] / push eax / mov ecx,esi / call [edx+x]
-    const string BfmeDispatchPattern = "8B 16 50 8B CE FF 92 ?? 00 00 00";
-
-    // game client's frame length setter
-    const string BfmeFrameMsSetterPattern = "F3 0F 2C 44 24 04 A3 ?? ?? ?? ?? C2 04 00";
-    // W3DView::scrollBy
-    const string BfmeSpellStorePattern = "33 C0 39 44 24 04 75 ?? 38 44 24 0C 75 ?? 8B 0D ?? ?? ?? ?? 83 B9 ?? ?? 00 00 06 74 ?? 8B 0D ?? ?? ?? ?? 38 41 ?? B8 ?? ?? ?? ?? 74 ?? B8";
-    const string BfmeScrollByPattern = "55 8B EC 83 EC 64 A1 ?? ?? ?? ?? 80 B8 C0 00 00 00 00 53 8B D9 74 06 80 7B 44 00 75 09 80 BB 01 25 00 00 00 74 07 33 C0 E9";
-
-    class BfmeSites { public uint Render, Logic, Limiter, TimeIat, FrameMs, FrameMsSetter, ScrollFunc, ScrollSlot, SpellStore, StoreJmp, StoreUpdate; public List<uint> Fps = new List<uint>(); public SchedSite Sched;
-        public List<Tuple<uint, byte[]>> Restore = new List<Tuple<uint, byte[]>>(); }
-
-    static BfmeSites FindBfme(byte[] img)
-    {
-        var hits = Scan(img, BfmeFrameMsSig);
-        if (hits.Count != 1) return null;
-        var b = new BfmeSites { Render = BitConverter.ToUInt32(img, hits[0] + 8), FrameMs = BitConverter.ToUInt32(img, hits[0] + 13) };
-        b.Logic = b.Render - 4;
-        Func<uint, int> val = va => { int o = (int)(va - ImageBase); return o > 0 && o + 4 <= img.Length ? BitConverter.ToInt32(img, o) : -1; };
-        if (val(b.Render) != 30 || val(b.Logic) != 5) return null;
-        byte[] R = BitConverter.GetBytes(b.Render), L = BitConverter.GetBytes(b.Logic);
-        Func<int, byte[], bool> at = (i, x) => img[i] == x[0] && img[i + 1] == x[1] && img[i + 2] == x[2] && img[i + 3] == x[3];
-        int end = TextEnd(img);
-        b.Fps.Add(ImageBase + (uint)hits[0] + 8);   // frame_ms init
-        for (int i = 0x1004; i < end - 16; i++)
-        {
-            if (!at(i, R)) continue;
-            // mov eax,[fps] / cdq / idiv [logic] = frames per tick
-            if (img[i - 1] == 0xA1 && img[i + 4] == 0x99 && img[i + 5] == 0xF7 && img[i + 6] == 0x3D && at(i + 7, L)) b.Fps.Add(ImageBase + (uint)i);
-            // cvtsi2ss xmm,[fps] / cvtsi2ss xmm,[logic] (the same ratio as floats)
-            else if (img[i - 4] == 0xF3 && img[i - 3] == 0x0F && img[i - 2] == 0x2A && img[i + 4] == 0xF3 && img[i + 5] == 0x0F && img[i + 6] == 0x2A && at(i + 8, L))
-                b.Fps.Add(ImageBase + (uint)i);
-            // rotwk 2.02 edits the two phase ratio sites
-            else if (img[i - 1] == 0xA1 && img[i + 4] == 0x99 && img[i + 5] == 0xF7 && img[i + 6] == 0x3D && !at(i + 7, L)
-                     && img[i + 11] == 0x56 && img[i + 12] == 0x6A && img[i + 13] == 0x06)
-            { b.Fps.Add(ImageBase + (uint)i); b.Restore.Add(Tuple.Create(ImageBase + (uint)i + 7, L)); }
-            else if (img[i - 1] == 0xA1 && img[i + 4] == 0x99 && img[i + 5] == 0xB8 && img[i + 10] == 0xEB && img[i + 12] == 0xC8
-                     && img[i + 13] == 0x83 && img[i + 14] == 0xF9 && img[i + 15] == 0x06)
-            { b.Fps.Add(ImageBase + (uint)i); b.Restore.Add(Tuple.Create(ImageBase + (uint)i + 5, new byte[] { 0xF7, 0x3D, L[0], L[1], L[2], L[3], 0x8B })); }
-        }
-        if (b.Fps.Count < 4) return null;
-        uint lim = FindUnique(img, BfmeLimiterPattern);
-        if (lim == 0) return null;
-        b.Limiter = lim + 6; b.TimeIat = BitConverter.ToUInt32(img, (int)(lim + 2 - ImageBase));
-        uint set = FindUnique(img, BfmeFrameMsSetterPattern);
-        if (set != 0 && BitConverter.ToUInt32(img, (int)(set - ImageBase) + 7) == b.FrameMs) b.FrameMsSetter = set;
-        // the spell store's per-frame update
-        int sbo = IndexOf(img, Encoding.ASCII.GetBytes("SetSpellButtonState\0"));
-        if (sbo > 0)
-        {
-            byte[] sb = BitConverter.GetBytes(ImageBase + (uint)sbo);
-            var sbRefs = new List<int>();
-            for (int i = 0x1000; i < end - 4; i++) if (at(i, sb)) sbRefs.Add(i);
-            var hitsW = new List<int>();
-            for (int i = 0x1000; i < end - 16; i++)
-            {
-                if (img[i] != 0x8B || img[i + 1] != 0x0D || img[i + 6] != 0x85 || img[i + 7] != 0xC9 || img[i + 8] != 0x74 || img[i + 9] != 0x05 || img[i + 10] != 0xE9 || img[i + 15] != 0xC3) continue;
-                long t = i + 15L + BitConverter.ToInt32(img, i + 11);
-                if (t < 0x1000 || t > end - 0x500) continue;
-                for (int k = (int)t; k < t + 0x500; k++)
-                {
-                    if (img[k] != 0xE8) continue;
-                    long ft = k + 5L + BitConverter.ToInt32(img, k + 1);
-                    if (sbRefs.Any(r => r >= ft && r < ft + 0x80)) { hitsW.Add(i); break; }
-                }
-            }
-            if (hitsW.Count == 1)
-            {
-                b.StoreJmp = ImageBase + (uint)hitsW[0] + 10;
-                b.StoreUpdate = ImageBase + (uint)(hitsW[0] + 15 + BitConverter.ToInt32(img, hitsW[0] + 11));
-            }
-        }
-        uint store = FindUnique(img, BfmeSpellStorePattern);
-        if (store != 0 && img[(int)(store - ImageBase) + 0x1B] == 0x74) b.SpellStore = store + 0x1B;
-        b.ScrollFunc = FindUnique(img, BfmeScrollByPattern);
-        if (b.ScrollFunc != 0)
-            for (int o = TextEnd(img) & ~3; o + 4 <= img.Length; o += 4)
-                if (BitConverter.ToUInt32(img, o) == b.ScrollFunc) { if (b.ScrollSlot != 0) { b.ScrollSlot = 0; break; } b.ScrollSlot = ImageBase + (uint)o; }
-        // scheduler hooks
-        uint adv = FindUnique(img, BfmeAdvancePattern), ip = FindUnique(img, BfmeInterpPattern);
-        if (adv != 0 && ip != 0 && at((int)(adv - ImageBase) + 15, R))
-        {
-            int a = (int)(adv - ImageBase);
-            byte phase = img[a + 2];
-            if (img[(int)(ip - ImageBase) + 9] == phase)
-            {
-                uint ex = 0, disp = 0;
-                foreach (uint m in FindAll(img, BfmeExitPattern)) if (m > adv && m < adv + 0x180) { ex = m; break; }
-                foreach (uint m in FindAll(img, BfmeDispatchPattern)) if (m > adv && m < adv + 0x180) { disp = BitConverter.ToUInt32(img, (int)(m - ImageBase) + 7); break; }
-                // the per-phase client call right after the advance
-                uint pre = FindUnique(img, "8B 0D ?? ?? ?? ?? 8B 49 ?? 6B C9 0A 8D 44 01 FF 57 50 E8");
-                if (ex != 0 && disp != 0 && pre > adv && pre < adv + 0x40)
-                    b.Sched = new SchedSite { Advance = adv, Exit = ex, Phase = phase, Interp = img[(int)(ip - ImageBase) + 24], Dispatch = disp, Tick = 3000 / 5,
-                                              PreGlobal = BitConverter.ToUInt32(img, (int)(pre - ImageBase) + 2), PreOff = img[(int)(pre - ImageBase) + 8], PreFn = CallTarget(img, pre + 18) };
-            }
-        }
-        return b;
-    }
-
-    static void ApplyPatchesBfme(IntPtr proc, byte[] img, int fps, BfmeSites b)
-    {
-        bool sched = b.Sched != null && On("sched");
-        found = "found: fps limiter" + (b.Sched != null ? " sched" : "") + (b.FrameMsSetter != 0 ? " animclock" : "") + (b.ScrollSlot != 0 ? " scroll" : "") + (b.SpellStore != 0 ? " spellstore" : "") +
-                " | missing:" + (b.Sched == null ? " sched" : "") + (b.FrameMsSetter == 0 ? " animclock" : "") + (b.ScrollSlot == 0 ? " scroll" : "") + (b.SpellStore == 0 ? " spellstore" : "");
-        IntPtr mem = Alloc(proc, 0x2000);   // the shared scheduler keeps tables at +1000h and up
-        if (mem == IntPtr.Zero) throw new Exception("couldn't allocate patch memory");
-        uint m = (uint)mem;
-        patchMem = m; patchMemSize = 0x2000; memWrites.Clear(); memOverlaps.Clear();
-        Write(proc, m, BitConverter.GetBytes(fps));
-        foreach (var r in b.Restore) Write(proc, r.Item1, r.Item2);
-        Redirect(proc, b.Fps, m);
-        // limiter: fild [esi+0Ch] / mov edi,eax (5 bytes) -> call: fild [fps] / mov edi,eax / ret
-        if (On("limiter"))
-        {
-            var s = new List<byte> { 0xDB, 0x05 }; s.AddRange(BitConverter.GetBytes(m)); s.AddRange(new byte[] { 0x8B, 0xF8, 0xC3 });
-            Write(proc, m + 0x300, s.ToArray());
-            var p = new List<byte> { 0xE8 }; p.AddRange(BitConverter.GetBytes(m + 0x300 - (b.Limiter + 5)));
-            Write(proc, b.Limiter, p.ToArray());
-        }
-        // frame length setter
-        if (b.FrameMsSetter != 0 && On("animclock"))
-        {
-            Write(proc, m + 0x350, BitConverter.GetBytes(30f / fps));
-            var s = new Asm(m + 0x320);
-            s.E(0xF3, 0x0F, 0x10, 0x44, 0x24, 0x04, 0xF3, 0x0F, 0x59, 0x05); s.D(m + 0x350);   // movss xmm0,[esp+4] / mulss xmm0,[30/fps]
-            s.E(0xF3, 0x0F, 0x2C, 0xC0, 0xA3); s.D(b.FrameMs); s.E(0xC2, 0x04, 0x00);           // cvttss2si eax,xmm0 / mov [frame_ms],eax / ret 4
-            Write(proc, m + 0x320, s.Done(0x30));
-            var p = new List<byte> { 0xE9 }; p.AddRange(BitConverter.GetBytes(m + 0x320 - (b.FrameMsSetter + 5)));
-            Write(proc, b.FrameMsSetter, p.ToArray());
-        }
-        if (b.SpellStore != 0 && On("spellstore") && fps > 30) Write(proc, b.SpellStore, new byte[] { 0xEB });
-        // spell store update at most every 33 ms
-        if (b.StoreJmp != 0 && On("spellstore") && fps > 30)
-        {
-            uint stub = m + 0xE00, last = m + 0xE80;
-            var a = new Asm(stub);
-            a.E(0x51);                                   // push ecx (the store)
-            a.E(0xFF, 0x15); a.D(b.TimeIat);             // call [timeGetTime]
-            a.E(0x8B, 0xD0);                             // mov edx,eax
-            a.E(0x2B, 0x05); a.D(last);                  // sub eax,[last]
-            a.E(0x83, 0xF8, 0x21); a.J(0x72, "skip");    // cmp eax,33 / jb skip
-            a.E(0x89, 0x15); a.D(last);                  // mov [last],edx
-            a.E(0x59);                                   // pop ecx
-            a.Rel(0xE9, b.StoreUpdate);                  // jmp update
-            a.L("skip");
-            a.E(0x59, 0xC3);                             // pop ecx / ret
-            Write(proc, stub, a.Done(0x40));
-            var p = new List<byte> { 0xE9 }; p.AddRange(BitConverter.GetBytes(stub - (b.StoreJmp + 5)));
-            Write(proc, b.StoreJmp, p.ToArray());
-        }
-        if (b.ScrollSlot != 0 && On("scroll") && fps > 30) PatchScrollBy(proc, b.ScrollSlot, b.ScrollFunc, fps, m + 0x4F0, m + 0x4F8, m + 0x3C0);
-        if (sched)
-        {
-            // its clock is timeGetTime straight from the import table: jmp [iat]
-            var t = new List<byte> { 0xFF, 0x25 }; t.AddRange(BitConverter.GetBytes(b.TimeIat));
-            Write(proc, m + 0xF80, t.ToArray());
-            b.Sched.TimeFn = m + 0xF80;
-            PatchScheduler(proc, img, b.Sched, m, m);
-        }
-        FlushCode(proc);
-        Func<IEnumerable<uint>, string> hex = l => string.Join(" ", l.Where(a => a != 0).Select(a => "0x" + a.ToString("X")));
-        patched = "patch memory 0x" + m.ToString("X") + "-0x" + (m + patchMemSize - 1).ToString("X") +
-            (memOverlaps.Count > 0 ? "\r\nPATCH MEMORY OVERLAP (please report): " + string.Join(", ", memOverlaps.Distinct()) : "") + "\r\nsites: fps " + hex(b.Fps) + " | limiter " + hex(new[] { b.Limiter }) + " | animclock " + hex(new[] { b.FrameMsSetter }) + " | scroll " + hex(new[] { b.ScrollSlot }) + " | spellstore " + hex(new[] { b.SpellStore, b.StoreJmp }) +
-            (b.Sched != null ? " | sched " + hex(new[] { b.Sched.Advance, b.Sched.Exit }) + string.Format(" phase {0:X} interp {1:X} dispatch {2:X}", b.Sched.Phase, b.Sched.Interp, b.Sched.Dispatch) : "") +
-            (b.Restore.Count > 0 ? " | restored stock code " + hex(b.Restore.Select(r => r.Item1)) : "");
-    }
 
     static int IndexOf(byte[] img, byte[] what)
     {
@@ -2715,62 +2231,22 @@ static class Program
         return site;
     }
 
-    // every "mov eax,[ecx] / call [eax+74h]"
-    static void UseRealClock(IntPtr proc, uint mem)
+    // A discrete update runs on the first draw in each 30 Hz interval.
+    // Each subsystem tracks its own last interval, including across pauses.
+    static byte[] VisualGate(uint stubVa, uint fn, uint last, uint step)
     {
-        byte[] m = Read(proc, mem, 0xF00), pat = { 0x8B, 0x01, 0xFF, 0x50, 0x74 };
-        for (int i = 0; i + 5 <= m.Length; i++)
-        {
-            int k = 0; while (k < 5 && m[i + k] == pat[k]) k++;
-            if (k < 5) continue;
-            uint at = mem + (uint)i;
-            var c = new List<byte> { 0xE8 }; c.AddRange(BitConverter.GetBytes(realClockFn - (at + 5)));
-            uint keep = patchMem; patchMem = 0;   // edits inside our own stubs on purpose, not an overlap
-            Write(proc, at, c.ToArray());
-            patchMem = keep;
-            i += 4;
-        }
+        var s = new Asm(stubVa);
+        s.E(0xA1); s.D(step); s.E(0x3B, 0x05); s.D(last); s.J(0x74, "skip");
+        s.E(0xA3); s.D(last); s.Rel(0xE9, fn);
+        s.L("skip"); s.E(0x33, 0xC0, 0xC3);
+        return s.Done(0x40);
     }
 
-    // acc += 30; if
     static void ThrottleParticles(IntPtr proc, uint site, uint sim, uint fpsVa, uint accVa, uint stubVa)
     {
-        if (realClockFn != 0)
-        {
-            uint last = accVa - 8 + 0x10C0;   // mem+10C0h (accVa = mem+8)
-            var t = new Asm(stubVa);
-            t.Rel(0xE8, realClockFn); t.E(0x8B, 0xD0, 0x2B, 0x05); t.D(last); t.E(0x89, 0x15); t.D(last);   // eax = frames since last
-            t.E(0x6B, 0xC0, 0x1E, 0x03, 0x05); t.D(accVa);                                                     // eax = eax*30 + acc
-            t.E(0x3B, 0x05); t.D(fpsVa); t.J(0x7C, "skip");
-            t.E(0x2B, 0x05); t.D(fpsVa); t.E(0x3B, 0x05); t.D(fpsVa); t.J(0x7C, "ok"); t.E(0x33, 0xC0);
-            t.L("ok");
-            t.E(0xA3); t.D(accVa); t.Rel(0xE9, sim);
-            t.L("skip");
-            t.E(0xA3); t.D(accVa); t.E(0xC3);
-            Write(proc, stubVa, t.Done(0xC0));
-            var jc = new List<byte> { 0xE8 }; jc.AddRange(BitConverter.GetBytes(stubVa - (site + 5)));
-            uint o2;
-            if (!Protect(proc, (IntPtr)site, (UIntPtr)5, PAGE_EXECUTE_READWRITE, out o2)) throw new Exception("couldn't unprotect game memory");
-            Write(proc, site, jc.ToArray());
-            Protect(proc, (IntPtr)site, (UIntPtr)5, o2, out o2);
-            return;
-        }
-        var s = new List<byte>();
-        Action<byte[]> e = b => s.AddRange(b);
-        Func<uint, byte[]> u = BitConverter.GetBytes;
-        e(new byte[] { 0xA1 }); e(u(accVa));                       // mov eax,[acc]
-        e(new byte[] { 0x83, 0xC0, 0x1E });                        // add eax,30
-        e(new byte[] { 0x3B, 0x05 }); e(u(fpsVa));                 // cmp eax,[fps]
-        e(new byte[] { 0x7C, 0x10 });                              // jl skip
-        e(new byte[] { 0x2B, 0x05 }); e(u(fpsVa));                 // sub eax,[fps]
-        e(new byte[] { 0xA3 }); e(u(accVa));                       // mov [acc],eax
-        uint jmpAt = stubVa + (uint)s.Count;
-        e(new byte[] { 0xE9 }); e(u(sim - (jmpAt + 5)));           // jmp simulate
-        e(new byte[] { 0xA3 }); e(u(accVa)); e(new byte[] { 0xC3 }); // skip: mov [acc],eax / ret
-        Write(proc, stubVa, s.ToArray());
-
+        Write(proc, stubVa, VisualGate(stubVa, sim, accVa, fpsVa + FrameRuntime.Step30));
         var call = new List<byte> { 0xE8 };
-        call.AddRange(u(stubVa - (site + 5)));
+        call.AddRange(BitConverter.GetBytes(stubVa - (site + 5)));
         uint old;
         if (!Protect(proc, (IntPtr)site, (UIntPtr)5, PAGE_EXECUTE_READWRITE, out old))
             throw new Exception("couldn't unprotect game memory");
@@ -2799,20 +2275,17 @@ static class Program
     // memory helpers
     static IntPtr Alloc(IntPtr proc, int size)
     {
-        return proc == IntPtr.Zero ? VirtualAlloc(IntPtr.Zero, (UIntPtr)size, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE)
-                                   : VirtualAllocEx(proc, IntPtr.Zero, (UIntPtr)size, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        return VirtualAlloc(IntPtr.Zero, (UIntPtr)size, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
     }
     static bool Protect(IntPtr proc, IntPtr addr, UIntPtr size, uint prot, out uint old)
     {
-        return proc == IntPtr.Zero ? VirtualProtect(addr, size, prot, out old) : VirtualProtectEx(proc, addr, size, prot, out old);
+        return VirtualProtect(addr, size, prot, out old);
     }
-    static void FlushCode(IntPtr proc) { FlushInstructionCache(proc == IntPtr.Zero ? GetCurrentProcess() : proc, IntPtr.Zero, UIntPtr.Zero); }
+    static void FlushCode(IntPtr proc) { FlushInstructionCache(GetCurrentProcess(), IntPtr.Zero, UIntPtr.Zero); }
     static byte[] Read(IntPtr proc, uint va, int n)
     {
         var b = new byte[n];
-        UIntPtr done;
-        if (proc == IntPtr.Zero) Marshal.Copy((IntPtr)va, b, 0, n);
-        else if (!ReadProcessMemory(proc, (IntPtr)va, b, (UIntPtr)n, out done)) throw new Exception(string.Format("couldn't read game memory at 0x{0:X}", va));
+        Marshal.Copy((IntPtr)va, b, 0, n);
         return b;
     }
     // patch memory bookkeeping
@@ -2833,12 +2306,10 @@ static class Program
     {
         TrackWrite(va, data.Length);
         uint old;
-        UIntPtr done;
+
         if (!Protect(proc, (IntPtr)va, (UIntPtr)data.Length, PAGE_EXECUTE_READWRITE, out old))
             throw new Exception(string.Format("couldn't write game memory at 0x{0:X}", va));
-        if (proc == IntPtr.Zero) Marshal.Copy(data, 0, (IntPtr)va, data.Length);
-        else if (!WriteProcessMemory(proc, (IntPtr)va, data, (UIntPtr)data.Length, out done))
-            throw new Exception(string.Format("couldn't write game memory at 0x{0:X}", va));
+        Marshal.Copy(data, 0, (IntPtr)va, data.Length);
         Protect(proc, (IntPtr)va, (UIntPtr)data.Length, old, out old);
     }
 
@@ -2846,14 +2317,7 @@ static class Program
     static extern IntPtr VirtualAlloc(IntPtr addr, UIntPtr size, uint type, uint protect);
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern bool VirtualProtect(IntPtr addr, UIntPtr size, uint protect, out uint old);
-    [DllImport("kernel32.dll", SetLastError = true)]
-    static extern IntPtr VirtualAllocEx(IntPtr h, IntPtr addr, UIntPtr size, uint type, uint protect);
-    [DllImport("kernel32.dll", SetLastError = true)]
-    static extern bool VirtualProtectEx(IntPtr h, IntPtr addr, UIntPtr size, uint protect, out uint old);
-    [DllImport("kernel32.dll", SetLastError = true)]
-    static extern bool WriteProcessMemory(IntPtr h, IntPtr addr, byte[] buf, UIntPtr size, out UIntPtr written);
-    [DllImport("kernel32.dll", SetLastError = true)]
-    static extern bool ReadProcessMemory(IntPtr h, IntPtr addr, byte[] buf, UIntPtr size, out UIntPtr read);
+
     [DllImport("kernel32.dll")] static extern bool FlushInstructionCache(IntPtr h, IntPtr addr, UIntPtr size);
     [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
 }
@@ -3000,7 +2464,7 @@ static class D3DHook
         return null;
     }
 
-    static void Log(string dir, string s) { try { File.AppendAllText(Path.Combine(dir, "SAGEUnlocked.log"), s + "\r\n"); } catch { } try { File.AppendAllText(Path.Combine(Path.GetTempPath(), "SAGEUnlocked.log"), s + "\r\n"); } catch { } }
+    static void Log(string dir, string s) { try { File.AppendAllText(Path.Combine(dir, Game.Log), s + "\r\n"); } catch { } try { File.AppendAllText(Path.Combine(Path.GetTempPath(), Game.Log), s + "\r\n"); } catch { } }
 
     static IntPtr Create9Hook(uint sdk)
     {
@@ -3143,16 +2607,7 @@ static class D3DHook
     [DllImport("kernel32.dll")] static extern bool VirtualProtect(IntPtr addr, UIntPtr size, uint protect, out uint old);
 }
 
-// for the drop-in dll (ExecuteInDefaultAppDomain wants static int Method(string))
-public static class DllEntry
-{
-    public static int Run(string dir) { return Program.InProcess(dir); }
-    // RA3HighFps.exe calls this by reflection (linux)
-    public static int Launch(IntPtr proc, string exe, string dir) { return Program.Launch(proc, exe, dir); }
-}
-
-// what the drop-in dll calls since 1.9.5
-namespace SAGEUnlocked
+namespace SageFramePacer
 {
     public static class DllEntry
     {
