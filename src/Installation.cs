@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Reflection;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 
@@ -47,9 +48,19 @@ namespace SageFramePacer
             }
         }
 
+        // Use a bounded stream buffer even for the full game executable.
+        // A cap change should not allocate another copy of the game image.
+        static string FileHash(string path)
+        {
+            using (var sha = SHA256.Create())
+            using (var reader = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read,
+                                               65536, FileOptions.SequentialScan))
+                return BitConverter.ToString(sha.ComputeHash(reader)).Replace("-", "");
+        }
+
         static bool Unchanged(string path, string hash)
         {
-            return !File.Exists(path) || Game.Hash(File.ReadAllBytes(path)) == hash;
+            return !File.Exists(path) || FileHash(path) == hash;
         }
 
         public InstallState Inspect()
@@ -90,7 +101,7 @@ namespace SageFramePacer
         {
             if (!File.Exists(exe)) throw new FileNotFoundException("Choose the folder containing " + game.RelativeExe + ".");
             if (dir.Length > 220) throw new IOException("The game folder path is too long. Choose a shorter path.");
-            if (!game.Matches(exe, File.ReadAllBytes(exe)))
+            if (FileHash(exe) != game.Sha256)
                 throw new InvalidDataException("Unsupported executable. This release requires the unmodified Steam build of " +
                                                game.Title + " " + game.Version + ".");
         }
@@ -130,8 +141,8 @@ namespace SageFramePacer
                     // With identical installed binaries, replace only the INI.
                     // The active game picks it up at the next settings check.
                     if (payload != null && state.Installed && !state.NeedsRepair && File.Exists(adapter) && File.Exists(module)
-                        && Game.Hash(payload[0]) == Game.Hash(File.ReadAllBytes(module))
-                        && Game.Hash(payload[2]) == Game.Hash(File.ReadAllBytes(adapter)))
+                        && Game.Hash(payload[0]) == FileHash(module)
+                        && Game.Hash(payload[2]) == FileHash(adapter))
                     {
                         PublishSettings(config, payload[1]);
                         return;
