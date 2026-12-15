@@ -16,7 +16,7 @@ set "MANAGER=src\Installation.cs src\Steam.cs src\Manager.cs src\MainWindow.cs"
 "%CSC%" %FLAGS% %RES% %UI% /target:winexe /out:build\SageFramePacer.exe %BASE% %MANAGER% || goto error
 echo Built build\SageFramePacer.exe
 if /I "%~1"=="test" (
-    "%CSC%" %FLAGS% %UI% /target:exe /main:Tests /out:build\Tests.exe %COMMON% %MANAGER% tests\Tests.cs || goto error
+    "%CSC%" %FLAGS% %RES% %UI% /target:exe /main:Tests /out:build\Tests.exe %COMMON% %MANAGER% tests\Tests.cs || goto error
     build\Tests.exe || goto error
 )
 popd

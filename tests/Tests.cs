@@ -158,7 +158,57 @@ internal static class Tests
                                                 TextWriter.Null), "conflicting command accepted");
     }
 
-    static int Main()
+    // Optional. Only read the user's Steam folders. Exercise real manager
+    // resources on a private, disposable copy of each supported executable.
+    static void SteamCopies(string temp)
+    {
+        string[] libraries = Steam.Libraries();
+        int seen = 0;
+        foreach (Game game in Game.All)
+        {
+            string original = Steam.Find(game, libraries);
+            if (original == "") continue;
+            new Installation(game, original).Verify();
+            string folder = Path.Combine(temp, "Steam copies", game.Folder);
+            string exe = Path.Combine(folder, game.RelativeExe);
+            string dir = Path.GetDirectoryName(exe);
+            Directory.CreateDirectory(dir);
+            File.Copy(Path.Combine(original, game.RelativeExe), exe);
+            File.SetAttributes(exe, FileAttributes.Normal);
+            var app = new Installation(game, folder);
+            string[] target = { "--dir", folder, "--game", game.Id };
+            Action<string[]> run = args => Check(Manager.Run(target.Concat(args).ToArray(), TextWriter.Null) == 0, "CLI error");
+            run(new[] { "--verify" });
+            run(new[] { "--fps", "144", "--stats" });
+            Check(app.Inspect().Installed && !app.Inspect().NeedsRepair && app.Inspect().Stats, "install failed");
+            string module = Path.Combine(dir, Game.Module);
+            string adapter = Path.Combine(dir, game.Adapter);
+            string ini = Path.Combine(dir, Game.Settings);
+            using (var hold = File.Open(module, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                run(new[] { "--fps", "73" });
+                Check(Options.Read(ini).Cap == 73 && !Options.Read(ini).Stats, "live edit failed");
+                run(new[] { "--fps", "Unlimited" });
+                Check(Options.Read(ini).Cap == FrameRate.Unlimited, "unlimited failed");
+            }
+            File.Delete(adapter);
+            Throws<InvalidDataException>(() => run(new[] { "--verify" }), "incomplete install verified");
+            run(new[] { "--fps", "60" });
+            run(new[] { "--verify" });
+            Check(File.Exists(adapter) && app.Inspect().Cap == 60, "repair failed");
+            File.WriteAllText(Path.Combine(dir, Game.Log), "fixture");
+            File.WriteAllText(Path.Combine(dir, Game.Metrics), "fixture");
+            run(new[] { "--remove" });
+            run(new[] { "--remove" });
+            Check(Directory.GetFiles(dir).Single() == exe, "uninstall left files");
+            app.Verify();
+            Console.WriteLine("Steam copy passed for {0} {1}", game.Title, game.Version);
+            ++seen;
+        }
+        Check(seen != 0, "No supported games in Steam libraries.");
+    }
+
+    static int Main(string[] args)
     {
         var root = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "SageFramePacer-" + Guid.NewGuid().ToString("N")));
         try
@@ -166,6 +216,8 @@ internal static class Tests
             Rates();
             Clocks();
             Files(root.FullName);
+            if (args.Length == 1 && args[0] == "--steam") SteamCopies(root.FullName);
+            else if (args.Length != 0) throw new ArgumentException("Use Tests.exe [--steam].");
             Console.WriteLine("{0} checks passed.", assertions);
             return 0;
         }
