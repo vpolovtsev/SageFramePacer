@@ -3,6 +3,7 @@ using System;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Threading;
 using System.Runtime.InteropServices;
 
 namespace SageFramePacer
@@ -11,19 +12,25 @@ namespace SageFramePacer
     {
         internal const int DeltaMs = 0x1A00, TickCount = 0x1A04, Step30 = 0x1A08;
         internal const int ArtFrame = 0x1A0C, ArtCeil = 0x1A10, ArtChanged = 0x1A14, MeasuredRate = 0x1A18;
-        readonly DrawRate drawRate;
+        // The engine needs a nonzero denominator for startup conversions.
+        // Only FrameSchedule controls the actual frame deadline.
+        internal const int ReferenceRate = 240;
+        DrawRate drawRate;
         readonly ArtClock art = new ArtClock();
-        readonly FrameSchedule schedule;
+        FrameSchedule schedule;
         readonly VisualClock clock = new VisualClock(Stopwatch.Frequency);
         readonly FrameFn callback;
         readonly long start = Stopwatch.GetTimestamp();
         readonly double[] zoomM = new double[2], zoomC = new double[2];
-        readonly int cap;
+        readonly string ini, metrics;
+        volatile Options requested;
+        Options applied;
+        string nextRow;
+        int cap;
         IntPtr data, gameClock;
         long sample;
         int frames, lastTick, lastMs;
         long visualMs;
-        string metrics;
 
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
         delegate uint FrameFn();
@@ -35,24 +42,77 @@ namespace SageFramePacer
             [FieldOffset(0)] public int Bits;
         }
 
-        public int WindowRate { get { return cap == 0 ? 2000 : cap; } }
-        public int Units { get { return cap == 0 ? 240 : cap; } }
         public double Rotation = 1.0;
         public uint FrameCallback { get { return unchecked((uint)Marshal.GetFunctionPointerForDelegate(callback).ToInt32()); } }
 
-        public FrameRuntime(int fps, string dir, bool stats)
+        public FrameRuntime(Options settings, string dir)
         {
-            cap = fps;
-            drawRate = new DrawRate(fps, Stopwatch.Frequency);
+            ini = Path.Combine(dir, Game.Settings);
+            metrics = Path.Combine(dir, Game.Metrics);
+            requested = applied = settings;
+            cap = settings.Cap;
+            drawRate = new DrawRate(cap, Stopwatch.Frequency);
             schedule = new FrameSchedule(cap, Stopwatch.Frequency);
             callback = BeginFrame;
-            if (stats)
+        }
+
+        public void StartSettingsMonitor()
+        {
+            new Thread(WatchSettings) { IsBackground = true, Name = "SageFramePacer settings" }.Start();
+        }
+
+        // Keep file reads, antivirus delays and diagnostic writes off the
+        // rendering thread. Invalid or incomplete edits retain the last cap.
+        void WatchSettings()
+        {
+            DateTime seen = DateTime.MinValue;
+            bool header = true;
+            while (true)
             {
-                metrics = Path.Combine(dir, Game.Metrics);
-                try { File.WriteAllText(metrics, "elapsed_ms,interval_ms,cap,frames,fps,ticks,client_ms\r\n"); }
-                catch (IOException) { metrics = null; }
-                catch (UnauthorizedAccessException) { metrics = null; }
+                Thread.Sleep(500);
+                try
+                {
+                    string row = Interlocked.Exchange(ref nextRow, null);
+                    if (row != null)
+                    {
+                        if (header) File.WriteAllText(metrics, "elapsed_ms,interval_ms,cap,frames,fps,ticks,client_ms\r\n");
+                        header = false;
+                        File.AppendAllText(metrics, row);
+                    }
+                }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+
+                try
+                {
+                    DateTime last = File.GetLastWriteTimeUtc(ini);
+                    if (last == seen) continue;
+                    Options update = Options.Read(ini);
+                    Options prior = requested;
+                    if (update.Game == prior.Game && (update.Cap != prior.Cap || update.Stats != prior.Stats))
+                        requested = update;
+                    seen = last;
+                }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+                catch (InvalidDataException) { }
+                catch (ArgumentException) { }
             }
+        }
+
+        void ChangeOptions(Options update, long now)
+        {
+            if (cap != update.Cap)
+            {
+                cap = update.Cap;
+                drawRate = new DrawRate(cap, Stopwatch.Frequency);
+                schedule = new FrameSchedule(cap, Stopwatch.Frequency);
+                schedule.Advance(now);
+            }
+            // The game clock continues uninterrupted. Don't publish a CSV
+            // sample containing frames from two different frame rates.
+            sample = 0;
+            applied = update;
         }
 
         public void Attach(IntPtr memory, IntPtr clientClock)
@@ -76,6 +136,8 @@ namespace SageFramePacer
         uint BeginFrame()
         {
             long now = schedule.Wait();
+            Options update = requested;
+            if (update != applied) ChangeOptions(update, now);
             clock.Advance(now);
             drawRate.Observe(now);
             Marshal.WriteInt32(data, MeasuredRate, drawRate.Rate);
@@ -102,26 +164,31 @@ namespace SageFramePacer
                 SetFloat(0xC00 + 8 * i, factor);
                 SetFloat(0xC04 + 8 * i, zoomC[i] * (1 - factor) / (1 - m));
             }
-            if (metrics != null) Sample(now);
+            if (applied.Stats) Sample(now);
             return unchecked((uint)((now - start) * 3000 / Stopwatch.Frequency + 1));
         }
 
         void Sample(long now)
         {
-            if (sample == 0) sample = now;
+            if (sample == 0)
+            {
+                sample = now;
+                frames = 0;
+                lastTick = Marshal.ReadInt32(data, TickCount);
+                lastMs = Marshal.ReadInt32(gameClock);
+                return;
+            }
             ++frames;
             if (now - sample < Stopwatch.Frequency) return;
             int ticks = Marshal.ReadInt32(data, TickCount);
             int ms = Marshal.ReadInt32(gameClock);
             double elapsed = (double)(now - sample) / Stopwatch.Frequency;
-            try
-            {
-                File.AppendAllText(metrics, string.Format(CultureInfo.InvariantCulture,
-                    "{0},{1:0.000},{2},{3},{4:0.00},{5},{6}\r\n",
-                    (now - start) * 1000 / Stopwatch.Frequency, elapsed * 1000, FrameRate.Format(cap),
-                    frames, frames / elapsed, ticks - lastTick, ms - lastMs));
-            }
-            catch (Exception) { metrics = null; }
+            // A reset of client time marks a map transition, not a negative delta.
+            string row = string.Format(CultureInfo.InvariantCulture,
+                "{0},{1:0.000},{2},{3},{4:0.00},{5},{6}\r\n",
+                (now - start) * 1000 / Stopwatch.Frequency, elapsed * 1000, FrameRate.Format(cap),
+                frames, frames / elapsed, ticks - lastTick, Math.Max(0, unchecked(ms - lastMs)));
+            Interlocked.Exchange(ref nextRow, row);
             lastTick = ticks; lastMs = ms; frames = 0; sample = now;
         }
     }

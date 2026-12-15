@@ -19,7 +19,6 @@ namespace SageFramePacer
 
     internal sealed class Installation
     {
-        const string Header = "; SageFramePacer 1";
         readonly Game game;
         readonly string exe, dir, config, module, adapter;
 
@@ -47,13 +46,6 @@ namespace SageFramePacer
             }
         }
 
-        static string ReadSetting(string[] lines, string key)
-        {
-            foreach (string line in lines)
-                if (line.StartsWith(key + "=", StringComparison.OrdinalIgnoreCase)) return line.Substring(key.Length + 1).Trim();
-            return "";
-        }
-
         static bool Unchanged(string path, string hash)
         {
             return !File.Exists(path) || Game.Hash(File.ReadAllBytes(path)) == hash;
@@ -70,17 +62,17 @@ namespace SageFramePacer
                 }
             if (File.Exists(config))
             {
-                var lines = File.ReadAllLines(config);
-                if (lines.Length == 0 || lines[0] != Header || ReadSetting(lines, "Game") != game.Id)
+                var lines = Options.ReadLines(config);
+                if (lines.Length == 0 || lines[0] != Options.Header || Options.Value(lines, "Game") != game.Id)
                     state.Conflict = "Unrecognized settings file. Check " + config;
-                else if (!Unchanged(adapter, ReadSetting(lines, "AdapterSHA256")) ||
-                         !Unchanged(module, ReadSetting(lines, "RuntimeSHA256")))
+                else if (!Unchanged(adapter, Options.Value(lines, "AdapterSHA256")) ||
+                         !Unchanged(module, Options.Value(lines, "RuntimeSHA256")))
                     state.Conflict = "The installed DLLs have changed. Check for other mods in " + dir;
                 else
                 {
                     state.Installed = true;
-                    state.Stats = ReadSetting(lines, "Stats") == "1";
-                    try { state.Cap = FrameRate.Parse(ReadSetting(lines, "FPS")); }
+                    state.Stats = Options.Value(lines, "Stats") == "1";
+                    try { state.Cap = FrameRate.Parse(Options.Value(lines, "FPS")); }
                     catch (ArgumentException) { state.Cap = 60; }
                 }
             }
@@ -105,7 +97,7 @@ namespace SageFramePacer
             FrameRate.Parse(FrameRate.Format(cap));
             Verify();
             byte[] native = Resource(game.Adapter), managed = Resource(Game.Module);
-            byte[] settings = Encoding.ASCII.GetBytes(string.Join("\r\n", Header, "Game=" + game.Id,
+            byte[] settings = Encoding.ASCII.GetBytes(string.Join("\r\n", Options.Header, "Game=" + game.Id,
                 "FPS=" + FrameRate.Format(cap), "Stats=" + (stats ? "1" : "0"), "AdapterSHA256=" + Game.Hash(native),
                 "RuntimeSHA256=" + Game.Hash(managed), ""));
             Change(new[] { managed, settings, native });
@@ -132,6 +124,15 @@ namespace SageFramePacer
                     InstallState state = Inspect();
                     if (state.Conflict != null) throw new IOException(state.Conflict);
                     if (payload == null && !state.Installed) return;
+                    // With identical installed binaries, replace only the INI.
+                    // The active game picks it up at the next settings check.
+                    if (payload != null && state.Installed && File.Exists(adapter) && File.Exists(module)
+                        && Game.Hash(payload[0]) == Game.Hash(File.ReadAllBytes(module))
+                        && Game.Hash(payload[2]) == Game.Hash(File.ReadAllBytes(adapter)))
+                    {
+                        PublishSettings(config, payload[1]);
+                        return;
+                    }
                     foreach (var process in Process.GetProcessesByName(Path.GetFileName(exe)))
                         using (process)
                         {
@@ -139,7 +140,7 @@ namespace SageFramePacer
                             try { running = !process.HasExited && string.Equals(process.MainModule.FileName, exe, StringComparison.OrdinalIgnoreCase); }
                             catch (InvalidOperationException) { continue; }
                             catch (System.ComponentModel.Win32Exception) { running = true; }
-                            if (running) throw new IOException("Close " + game.Title + " before changing its settings.");
+                            if (running) throw new IOException("Close " + game.Title + " before installing, updating or removing the patch.");
                         }
 
                     var files = new List<string> { module, config, adapter };
@@ -152,6 +153,18 @@ namespace SageFramePacer
                 }
                 finally { gate.ReleaseMutex(); }
             }
+        }
+
+        internal static void PublishSettings(string path, byte[] settings)
+        {
+            string next = path + "." + Guid.NewGuid().ToString("N").Substring(0, 10);
+            var stream = new FileStream(next, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+            try
+            {
+                using (stream) stream.Write(settings, 0, settings.Length);
+                File.Replace(next, path, null);
+            }
+            finally { if (File.Exists(next)) File.Delete(next); }
         }
 
         // Prepare everything before removing a single file. Disable the game's

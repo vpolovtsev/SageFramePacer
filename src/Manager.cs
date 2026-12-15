@@ -100,7 +100,7 @@ namespace SageFramePacer
             {
                 int cap = FrameRate.Parse(fps);
                 target.Apply(cap, stats);
-                output.WriteLine("{0} FPS = {1}. Launch the game normally.", game.Title, FrameRate.Format(cap));
+                output.WriteLine("{0} FPS = {1}. Applied to this installation.", game.Title, FrameRate.Format(cap));
             }
             return 0;
         }

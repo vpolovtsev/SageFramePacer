@@ -161,7 +161,9 @@ namespace SageFramePacer
                 summary.Text = state.Installed
                     ? "Installed   /   " + (state.Cap == 0 ? "Unlimited" : rate.Text + " FPS")
                     : "Original game timing";
-                result.Text = "Close the game before applying changes. Start it normally afterward. VSync or a driver cap can still limit FPS.";
+                result.Text = state.Installed
+                    ? "You can change the cap during play. Close the game before restoring the original timing."
+                    : "Close the game to install. Start it normally afterward. VSync or a driver cap can still limit FPS.";
                 ValidateRate();
             }
             catch (Exception e) { ShowError(e); }
@@ -194,7 +196,7 @@ namespace SageFramePacer
                 else install.Apply(FrameRate.Parse(rate.Text), stats.Checked);
                 ShowGame(current);
                 result.Text = remove ? "The patch has been removed. Launch the game as usual."
-                                     : "Saved. Launch the game as usual. Disable VSync in the game if you want to exceed your display's refresh rate.";
+                                     : "Saved. The cap also updates during play. VSync and driver settings can still limit FPS.";
                 result.ForeColor = Good;
             }
             catch (Exception e) { ShowError(e); }

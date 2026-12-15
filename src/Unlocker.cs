@@ -9,7 +9,6 @@ using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
-using System.Text.RegularExpressions;
 using System.Threading;
 
 static class Program
@@ -84,8 +83,8 @@ static class Program
         try
         {
             string ini = Path.Combine(dir, Game.Settings);
-            Game game = Game.ById(ReadIni(ini, "Game"));
-            int cap = FrameRate.Parse(ReadIni(ini, "FPS"));
+            Options options = Options.Read(ini);
+            Game game = options.Game;
             byte[] bytes = File.ReadAllBytes(exe);
             if (!game.Matches(exe, bytes) || Process.GetCurrentProcess().MainModule.BaseAddress.ToInt64() != ImageBase)
                 throw new NotSupportedException("Unsupported build of " + game.Title);
@@ -95,10 +94,11 @@ static class Program
             if (pacing.Count == 0 || pacing.Any(va => BitConverter.ToUInt32(Read(va, 4), 0)
                 != BitConverter.ToUInt32(img, (int)(va - ImageBase))))
                 throw new InvalidOperationException("The game's timing has already been modified.");
-            timing = new FrameRuntime(cap, dir, ReadIni(ini, "Stats") == "1");
-            ApplyPatches(img, timing.Units);
+            timing = new FrameRuntime(options, dir);
+            ApplyPatches(img, FrameRuntime.ReferenceRate);
+            timing.StartSettingsMonitor();
             WriteLog(dir, DateTime.Now + "  SageFramePacer " + Version + "  " + game.Title + " " + game.Version +
-                "  FPS=" + FrameRate.Format(cap) + "\r\n" + found + "\r\n" + patched + "\r\n");
+                "  FPS=" + FrameRate.Format(options.Cap) + "\r\n" + found + "\r\n" + patched + "\r\n");
             return 1;
         }
         catch (Exception e)
@@ -207,7 +207,7 @@ static class Program
 
         if (fades.Count > 0) PatchFadeFrameReads(img, fades, (uint)mem, (uint)mem + 0x440);
         if (scrollSlot != 0) PatchScrollBy(scrollSlot, scrollFunc, fps, (uint)mem + 0x4F0, (uint)mem + 0x4F8, (uint)mem + 0x3C0);
-        if (interpWindow.Count > 0) PatchInterpWindow(interpWindow, fps);
+        if (interpWindow.Count > 0) PatchInterpWindow(interpWindow);
         if (held != null) PatchHeldCamera(img, held, fps, (uint)mem + 0xC00, (uint)mem + 0xC40);
         PatchScheduler(img, schedSite, (uint)mem, (uint)mem, true);
         DisableWholeMsLimiter(limiter, limiterRA3);
@@ -298,18 +298,6 @@ static class Program
         }
     }
 
-
-
-    static string ReadIni(string ini, string key)
-    {
-        if (!File.Exists(ini)) return null;
-        foreach (string line in File.ReadAllLines(ini))
-        {
-            var m = Regex.Match(line, @"^\s*" + key + @"\s*=\s*(.*?)\s*$", RegexOptions.IgnoreCase);
-            if (m.Success && m.Groups[1].Value.Length > 0) return m.Groups[1].Value;
-        }
-        return null;
-    }
 
 
     // ---- signatures ---- -1 = wildcard
@@ -894,9 +882,11 @@ static class Program
         return list.Count == 2 || list.Count == 3 ? list : new List<uint>();
     }
 
-    static void PatchInterpWindow(List<uint> sites, int fps)
+    static void PatchInterpWindow(List<uint> sites)
     {
-        byte frames = (byte)Math.Min(127, Math.Max(6, (timing.WindowRate + 14) / 15 + 2));
+        // This signed-byte age cutoff counts draws. Reserve all 127 so
+        // switching to Unlimited doesn't freeze movement between logic ticks.
+        const byte frames = 127;
         foreach (uint s in sites)
         {
             uint old;

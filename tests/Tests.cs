@@ -2,6 +2,7 @@
 using System;
 using System.IO;
 using System.Linq;
+using System.Text;
 using SageFramePacer;
 
 internal static class Tests
@@ -112,6 +113,25 @@ internal static class Tests
                 "FPS=Unlimited", "Stats=1", "RuntimeSHA256=" + Game.Hash(File.ReadAllBytes(module)),
                 "AdapterSHA256=" + Game.Hash(File.ReadAllBytes(adapter)) });
             Check(app.Inspect().Installed && app.Inspect().Stats && app.Inspect().Cap == 0, "reading installed settings");
+            string ini = File.ReadAllText(config);
+            foreach (string cap in new[] { "30", "73", "144", "1000", "Unlimited" })
+            {
+                byte[] settings = Encoding.ASCII.GetBytes(ini.Replace("FPS=Unlimited", "FPS=" + cap));
+                Installation.PublishSettings(config, settings);
+                var loaded = Options.Read(config);
+                Check(loaded.Game == game && loaded.Stats && loaded.Cap == FrameRate.Parse(cap), "wrong live update");
+                Check(File.ReadAllText(module) == "ours" && File.ReadAllText(adapter) == "another mod", "DLL rewritten");
+            }
+            Check(Directory.GetFiles(dir).Length == 4, "extra settings files");
+            Throws<IOException>(() => Installation.PublishSettings(config + ".missing", new byte[0]), "missing destination");
+            Check(Directory.GetFiles(dir).Length == 4, "leaked temporary settings");
+            File.WriteAllText(config, "wrong header");
+            Throws<InvalidDataException>(() => Options.Read(config), "invalid header");
+            File.WriteAllText(config, new string('x', 4097));
+            Throws<InvalidDataException>(() => Options.Read(config), "oversized file");
+            File.WriteAllText(config, ini.Replace("FPS=Unlimited", "FPS=7"));
+            Throws<ArgumentException>(() => Options.Read(config), "invalid live setting");
+            File.WriteAllText(config, ini);
             File.WriteAllText(adapter, "changed");
             Throws<IOException>(() => app.Restore(), "changed DLL was removed");
             File.WriteAllText(adapter, "another mod");

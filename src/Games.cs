@@ -56,6 +56,49 @@ namespace SageFramePacer
         }
     }
 
+    internal sealed class Options
+    {
+        public const string Header = "; SageFramePacer 1";
+        public readonly Game Game;
+        public readonly int Cap;
+        public readonly bool Stats;
+
+        Options(Game game, int cap, bool stats)
+        {
+            Game = game; Cap = cap; Stats = stats;
+        }
+
+        internal static string Value(string[] lines, string key)
+        {
+            foreach (string line in lines)
+            {
+                int split = line.IndexOf('=');
+                if (split > 0 && line.Substring(0, split).Trim().Equals(key, StringComparison.OrdinalIgnoreCase))
+                    return line.Substring(split + 1).Trim();
+            }
+            return "";
+        }
+
+        internal static string[] ReadLines(string ini)
+        {
+            // A reader of the previous file must not block an atomic cap change.
+            using (var input = File.Open(ini, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            {
+                if (input.Length > 4096) throw new InvalidDataException("Settings file is too large.");
+                using (var reader = new StreamReader(input))
+                    return reader.ReadToEnd().Split(new[] { "\r\n", "\n", "\r" }, StringSplitOptions.None);
+            }
+        }
+
+        public static Options Read(string ini)
+        {
+            string[] lines = ReadLines(ini);
+            if (lines.Length == 0 || lines[0] != Header) throw new InvalidDataException("Unrecognized settings file.");
+            return new Options(Game.ById(Value(lines, "Game")), FrameRate.Parse(Value(lines, "FPS")),
+                               Value(lines, "Stats") == "1");
+        }
+    }
+
     internal static class FrameRate
     {
         public const int Unlimited = 0, Min = 30, Max = 1000;
