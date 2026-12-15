@@ -118,6 +118,7 @@ internal static class Tests
             {
                 byte[] settings = Encoding.ASCII.GetBytes(ini.Replace("FPS=Unlimited", "FPS=" + cap));
                 Installation.PublishSettings(config, settings);
+                Check(!app.Inspect().NeedsRepair, "valid settings requested repair");
                 var loaded = Options.Read(config);
                 Check(loaded.Game == game && loaded.Stats && loaded.Cap == FrameRate.Parse(cap), "wrong live update");
                 Check(File.ReadAllText(module) == "ours" && File.ReadAllText(adapter) == "another mod", "DLL rewritten");
@@ -131,7 +132,11 @@ internal static class Tests
             Throws<InvalidDataException>(() => Options.Read(config), "oversized file");
             File.WriteAllText(config, ini.Replace("FPS=Unlimited", "FPS=7"));
             Throws<ArgumentException>(() => Options.Read(config), "invalid live setting");
+            Check(app.Inspect().NeedsRepair, "invalid cap reported as active");
             File.WriteAllText(config, ini);
+            File.Delete(module);
+            Check(app.Inspect().NeedsRepair && app.Inspect().CanApply, "missing module not repairable");
+            File.WriteAllText(module, "ours");
             File.WriteAllText(adapter, "changed");
             Throws<IOException>(() => app.Restore(), "changed DLL was removed");
             File.WriteAllText(adapter, "another mod");

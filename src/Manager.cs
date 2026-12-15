@@ -56,7 +56,7 @@ namespace SageFramePacer
                             var installation = new Installation(item, root);
                             installation.Verify();
                             var state = installation.Inspect();
-                            status = state.Conflict ?? (state.Installed ? FrameRate.Format(state.Cap) : "Stock");
+                            status = state.Conflict ?? (state.NeedsRepair ? "Repair needed" : state.Installed ? FrameRate.Format(state.Cap) : "Stock");
                         }
                         catch (Exception error) { status = error.Message; }
                     }
@@ -88,6 +88,7 @@ namespace SageFramePacer
                 target.Verify();
                 InstallState state = target.Inspect();
                 if (state.Conflict != null) throw new IOException(state.Conflict);
+                if (state.NeedsRepair) throw new InvalidDataException(InstallState.RepairMessage);
                 output.WriteLine("{0} {1} verified. {2}", game.Title, game.Version,
                     state.Installed ? "FPS = " + FrameRate.Format(state.Cap) : "Stock");
             }

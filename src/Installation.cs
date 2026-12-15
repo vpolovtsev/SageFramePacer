@@ -11,7 +11,8 @@ namespace SageFramePacer
 {
     internal sealed class InstallState
     {
-        public bool Installed, Stats;
+        public bool Installed, Stats, NeedsRepair;
+        public const string RepairMessage = "Some patch files or settings are missing or invalid. Close the game and apply a cap again to repair.";
         public int Cap = 60;
         public string Conflict;
         public bool CanApply { get { return Conflict == null; } }
@@ -71,9 +72,11 @@ namespace SageFramePacer
                 else
                 {
                     state.Installed = true;
-                    state.Stats = Options.Value(lines, "Stats") == "1";
+                    string stats = Options.Value(lines, "Stats");
+                    state.Stats = stats == "1";
+                    state.NeedsRepair = !File.Exists(module) || !File.Exists(adapter) || (stats != "0" && stats != "1");
                     try { state.Cap = FrameRate.Parse(Options.Value(lines, "FPS")); }
-                    catch (ArgumentException) { state.Cap = 60; }
+                    catch (ArgumentException) { state.NeedsRepair = true; }
                 }
             }
             else if (File.Exists(adapter) || File.Exists(module))
@@ -126,7 +129,7 @@ namespace SageFramePacer
                     if (payload == null && !state.Installed) return;
                     // With identical installed binaries, replace only the INI.
                     // The active game picks it up at the next settings check.
-                    if (payload != null && state.Installed && File.Exists(adapter) && File.Exists(module)
+                    if (payload != null && state.Installed && !state.NeedsRepair && File.Exists(adapter) && File.Exists(module)
                         && Game.Hash(payload[0]) == Game.Hash(File.ReadAllBytes(module))
                         && Game.Hash(payload[2]) == Game.Hash(File.ReadAllBytes(adapter)))
                     {

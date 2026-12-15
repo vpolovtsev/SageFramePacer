@@ -164,6 +164,13 @@ namespace SageFramePacer
                 result.Text = state.Installed
                     ? "You can change the cap during play. Close the game before restoring the original timing."
                     : "Close the game to install. Start it normally afterward. VSync or a driver cap can still limit FPS.";
+                if (state.NeedsRepair)
+                {
+                    apply.Text = "Repair";
+                    summary.Text = "Repair needed";
+                    summary.ForeColor = Error;
+                    result.Text = InstallState.RepairMessage;
+                }
                 ValidateRate();
             }
             catch (Exception e) { ShowError(e); }
