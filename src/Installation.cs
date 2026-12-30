@@ -12,7 +12,7 @@ namespace SageFramePacer
 {
     internal sealed class InstallState
     {
-        public bool Installed, Stats, NeedsRepair;
+        public bool Installed, Stats, NeedsRepair, LargeAddressAware, ManagedLargeAddressAware, SteamP2P;
         public const string RepairMessage = "Some patch files or settings are missing or invalid. Close the game and apply a cap again to repair.";
         public int Cap = 60;
         public string Conflict;
@@ -66,6 +66,7 @@ namespace SageFramePacer
         public InstallState Inspect()
         {
             var state = new InstallState();
+            state.LargeAddressAware = SageFramePacer.LargeAddressAware.IsEnabled(exe);
             foreach (string path in new[] { adapter, module, config, Path.Combine(dir, Game.Log), Path.Combine(dir, Game.Metrics) })
                 if (Directory.Exists(path) || (File.Exists(path) && (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0))
                 {
@@ -84,8 +85,15 @@ namespace SageFramePacer
                 {
                     state.Installed = true;
                     string stats = Options.Value(lines, "Stats");
+                    string laaVal = Options.Value(lines, "LAA");
+                    string p2pVal = Options.Value(lines, "SteamP2P");
                     state.Stats = stats == "1";
-                    state.NeedsRepair = !File.Exists(module) || !File.Exists(adapter) || (stats != "0" && stats != "1");
+                    state.ManagedLargeAddressAware = laaVal == "1";
+                    state.SteamP2P = game.HasMultiplayer && p2pVal == "1";
+                    state.NeedsRepair = !File.Exists(module) || !File.Exists(adapter) || (stats != "0" && stats != "1")
+                                        || (laaVal != "" && laaVal != "0" && laaVal != "1")
+                                        || (p2pVal != "" && p2pVal != "0" && p2pVal != "1")
+                                        || (state.ManagedLargeAddressAware && !state.LargeAddressAware);
                     try { state.Cap = FrameRate.Parse(Options.Value(lines, "FPS")); }
                     catch (ArgumentException) { state.NeedsRepair = true; }
                 }
@@ -101,31 +109,55 @@ namespace SageFramePacer
         {
             if (!File.Exists(exe)) throw new FileNotFoundException("Choose the folder containing " + game.RelativeExe + ".");
             if (dir.Length > 220) throw new IOException("The game folder path is too long. Choose a shorter path.");
-            if (FileHash(exe) != game.Sha256)
+            bool laa;
+            if (!LargeAddressAware.MatchesPath(game, exe, out laa))
                 throw new InvalidDataException("Unsupported executable. This release requires the unmodified Steam build of " +
                                                game.Title + " " + game.Version + ".");
         }
 
         public void Apply(int cap, bool stats)
         {
+            Apply(cap, stats, null, null);
+        }
+
+        public void Apply(int cap, bool stats, bool? laa)
+        {
+            Apply(cap, stats, laa, null);
+        }
+
+        public void Apply(int cap, bool stats, bool? laa, bool? steamP2P)
+        {
+            if (steamP2P == true && !game.HasMultiplayer)
+                throw new ArgumentException(game.Title + " is single-player only and does not support Steam P2P matchmaking.");
             FrameRate.Parse(FrameRate.Format(cap));
             Verify();
             byte[] native = Resource(game.Adapter), managed = Resource(Game.Module);
-            byte[] settings = Encoding.ASCII.GetBytes(string.Join("\r\n", Options.Header, "Game=" + game.Id,
-                "FPS=" + FrameRate.Format(cap), "Stats=" + (stats ? "1" : "0"), "AdapterSHA256=" + Game.Hash(native),
-                "RuntimeSHA256=" + Game.Hash(managed), ""));
-            Change(new[] { managed, settings, native });
+            Change(cap, stats, laa, steamP2P, native, managed);
         }
 
         public void Restore()
         {
             // After a Steam update the executable hash may have changed. Restore
             // only cares about the identity of the patch's own files.
-            Change(null);
+            Change(0, false, null, null, null, null);
         }
 
-        void Change(byte[][] payload)
+        void EnsureGameNotRunning()
         {
+            foreach (var process in Process.GetProcessesByName(Path.GetFileName(exe)))
+                using (process)
+                {
+                    bool running;
+                    try { running = !process.HasExited && string.Equals(process.MainModule.FileName, exe, StringComparison.OrdinalIgnoreCase); }
+                    catch (InvalidOperationException) { continue; }
+                    catch (System.ComponentModel.Win32Exception) { running = true; }
+                    if (running) throw new IOException("Close " + game.Title + " before installing, updating or removing the patch.");
+                }
+        }
+
+        void Change(int cap, bool stats, bool? laa, bool? steamP2P, byte[] native, byte[] managed)
+        {
+            bool remove = native == null;
             using (var gate = new Mutex(false, @"Local\SageFramePacer-" + game.Id))
             {
                 try
@@ -137,33 +169,71 @@ namespace SageFramePacer
                 {
                     InstallState state = Inspect();
                     if (state.Conflict != null) throw new IOException(state.Conflict);
-                    if (payload == null && !state.Installed) return;
-                    // With identical installed binaries, replace only the INI.
-                    // The active game picks it up at the next settings check.
-                    if (payload != null && state.Installed && !state.NeedsRepair && File.Exists(adapter) && File.Exists(module)
-                        && Game.Hash(payload[0]) == FileHash(module)
-                        && Game.Hash(payload[2]) == FileHash(adapter))
+                    if (remove && !state.Installed) return;
+
+                    if (remove)
                     {
-                        PublishSettings(config, payload[1]);
+                        EnsureGameNotRunning();
+                        bool isLaa;
+                        bool restoreExe = state.ManagedLargeAddressAware && File.Exists(exe)
+                                          && LargeAddressAware.MatchesPath(game, exe, out isLaa) && isLaa;
+                        var files = new List<string> { Path.Combine(dir, Game.Metrics), Path.Combine(dir, Game.Log), module, config, adapter };
+                        if (restoreExe) LargeAddressAware.SetFlag(game, exe, false);
+                        try { Replace(files.ToArray(), null); }
+                        catch
+                        {
+                            if (restoreExe)
+                            {
+                                try { LargeAddressAware.SetFlag(game, exe, true); } catch { }
+                            }
+                            throw;
+                        }
                         return;
                     }
-                    foreach (var process in Process.GetProcessesByName(Path.GetFileName(exe)))
-                        using (process)
-                        {
-                            bool running;
-                            try { running = !process.HasExited && string.Equals(process.MainModule.FileName, exe, StringComparison.OrdinalIgnoreCase); }
-                            catch (InvalidOperationException) { continue; }
-                            catch (System.ComponentModel.Win32Exception) { running = true; }
-                            if (running) throw new IOException("Close " + game.Title + " before installing, updating or removing the patch.");
-                        }
 
-                    var files = new List<string> { module, config, adapter };
-                    if (payload == null)
+                    bool currentExeLaa = LargeAddressAware.IsEnabled(exe);
+                    bool targetExeLaa = laa.HasValue ? laa.Value : currentExeLaa;
+                    bool managedLaa;
+                    if (laa.HasValue)
+                        managedLaa = laa.Value ? (state.ManagedLargeAddressAware || !currentExeLaa) : false;
+                    else
+                        managedLaa = state.ManagedLargeAddressAware;
+
+                    bool targetP2P = game.HasMultiplayer && (steamP2P.HasValue ? steamP2P.Value : state.SteamP2P);
+
+                    byte[] settings = Encoding.ASCII.GetBytes(string.Join("\r\n", Options.Header, "Game=" + game.Id,
+                        "FPS=" + FrameRate.Format(cap), "Stats=" + (stats ? "1" : "0"),
+                        "LAA=" + (managedLaa ? "1" : "0"),
+                        "SteamP2P=" + (targetP2P ? "1" : "0"),
+                        "AdapterSHA256=" + Game.Hash(native),
+                        "RuntimeSHA256=" + Game.Hash(managed), ""));
+
+                    // With identical installed binaries and unchanged LAA state, replace only the INI.
+                    // The active game picks it up at the next settings check.
+                    if (targetExeLaa == currentExeLaa && state.Installed && !state.NeedsRepair
+                        && File.Exists(adapter) && File.Exists(module)
+                        && Game.Hash(managed) == FileHash(module)
+                        && Game.Hash(native) == FileHash(adapter))
                     {
-                        files.Insert(0, Path.Combine(dir, Game.Log));
-                        files.Insert(0, Path.Combine(dir, Game.Metrics));
+                        PublishSettings(config, settings);
+                        return;
                     }
-                    Replace(files.ToArray(), payload);
+
+                    EnsureGameNotRunning();
+                    bool changeExe = targetExeLaa != currentExeLaa;
+                    if (changeExe) LargeAddressAware.SetFlag(game, exe, targetExeLaa);
+                    try
+                    {
+                        Replace(new[] { module, config, adapter }, new[] { managed, settings, native });
+                    }
+                    catch
+                    {
+                        if (changeExe)
+                        {
+                            try { LargeAddressAware.SetFlag(game, exe, currentExeLaa); } catch { }
+                        }
+                        throw;
+                    }
                 }
                 finally { gate.ReleaseMutex(); }
             }

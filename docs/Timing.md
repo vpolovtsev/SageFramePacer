@@ -44,5 +44,6 @@ The installation manager checks for conflicting files, stages replacements, and 
 | `src/MainWindow.cs`, `src/Manager.cs`, `src/Installation.cs` | Windows UI, CLI, install, repair and restore |
 | `src/Timing.cs` | Deadline math, visual clocks and rate estimation |
 | `src/FrameRuntime.cs` | Per-frame updates, live settings and optional CSV |
+| `src/SteamP2P.cs` | Virtual LAN over Valve SDR and Steam Friends P2P matchmaking |
 | `src/Unlocker.cs` and `dll/proxy.c` | Verified game adapters and original engine integration |
 | `tests/Tests.cs` | Clock, configuration, rollback and Steam-copy tests |

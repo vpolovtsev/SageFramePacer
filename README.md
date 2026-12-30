@@ -2,7 +2,7 @@
 
 Set the render cap independently for **Red Alert 3**, **Uprising**, **Tiberium Wars** and **Kane's Wrath**. Choose a preset, type any whole number from **30 to 1000 FPS**, or select **Unlimited**. You can change the cap while playing. The simulation keeps its own timing.
 
-[Download the Windows beta](https://github.com/vpolovtsev/SageFramePacer/releases/download/v0.1.0-beta.1/SageFramePacer-0.1.0-beta.1-windows.zip) · [Release notes and SHA-256](https://github.com/vpolovtsev/SageFramePacer/releases/tag/v0.1.0-beta.1) · [Playtest results](docs/Testing.md) · [Timing design](docs/Timing.md)
+[Download the Windows beta](https://github.com/vpolovtsev/SageFramePacer/releases/download/v0.2.0-beta.1/SageFramePacer-0.2.0-beta.1-windows.zip) · [Release notes and SHA-256](https://github.com/vpolovtsev/SageFramePacer/releases/tag/v0.2.0-beta.1) · [Playtest results](docs/Testing.md) · [Timing design](docs/Timing.md)
 
 ## Getting started
 
@@ -13,7 +13,7 @@ Set the render cap independently for **Red Alert 3**, **Uprising**, **Tiberium W
 
 To uninstall, close the game, select it in the manager and click **Restore original**. Repeat for each patched game. Choosing **30** keeps the patch installed with an exact 30 FPS cap.
 
-**Single-player beta.** Tested in windowed skirmishes and replays with the listed Windows Steam builds. Use the unmodified game for multiplayer. Campaigns, every effect, other mods, Linux/Proton and other game versions have not been fully tested. Back up valuable saves before trying a mod.
+**Beta release.** Tested with the listed Windows Steam builds, including 4K fullscreen boot fixes and opt-in 4 GB LAA. Steam Friends P2P matchmaking (Network/LAN over Valve SDR) is experimental on Red Alert 3, Tiberium Wars and Kane's Wrath (*Uprising* is single-player only) — live 2-account P2P playtesting is still in progress, and all peers in a match must match on Steam P2P and LAA vs stock. Campaigns, every effect, other mods, Linux/Proton and other game versions have not been fully tested. Back up valuable saves before trying a mod.
 
 ## Supported games
 
@@ -42,6 +42,9 @@ The patch adds files next to the game executable. The original game files stay i
 - **Existing mod or changed DLL** means the manager found a conflicting file. It leaves that file alone. Use the original mod's removal instructions or test on a clean copy.
 - **Repair needed** means the manager recognizes an incomplete installation. Close the game and click **Repair**. For a new version, close the game and apply the cap from the new manager.
 - **Still at 30 FPS** — check `SageFramePacer.log` after starting the game. Confirm the correct game folder, VSync and any external limiter. To measure game time alongside FPS, enable the CSV checkbox and save. See [interpreting diagnostics](docs/Testing.md#reading-the-csv).
+- **4K and fullscreen stability** — the drop-in proxy enables process DPI awareness on all four games so scaled 4K displays (125%–200% DPI) do not virtualize window or cursor metrics. On Tiberium Wars and Kane's Wrath, the runtime also fixes fullscreen D3D9 bugs in memory (`End_Scene` crashing on non-fatal `Present()` statuses, `Set_Device_Resolution` failing to resize the fullscreen window before `Reset()`, `Reset_Device` keeping a stale refresh rate and aborting after 50 failed retries, and `Find_Display_Mode` checking windowed mode in fullscreen). Check `SageFramePacer.log` for `d3dpresent d3dres d3dreset d3dmode`.
+- **4 GB memory patch (opt-in LAA)** — the original game executables stay untouched on disk by default. For heavier 4K setups, you can opt in to Large Address Aware (4 GB virtual address space) with the checkbox in the manager or `--laa`. The manager updates the PE32 flag and checksum atomically, verifies both stock and LAA builds (including pre-existing NTCore 4GB patches), and restores the exact stock executable on **Restore original** / `--remove` if SageFramePacer applied the flag. Use `--no-laa` to revert to the stock executable while keeping the patch installed.
+- **Steam Friends P2P matchmaking (opt-in)** — available for **Red Alert 3**, **Tiberium Wars** and **Kane's Wrath** (*Uprising* is single-player only). When enabled via the checkbox or `--steam-p2p`, the runtime tunnels the game's **Network / LAN** traffic over Valve's Steam Datagram Relay (`ISteamNetworkingMessages`) using Friends-Only Steam lobbies and virtual `10.240.x.y` addresses — no port forwarding or third-party servers required. Launch the game to auto-host a Friends-Only lobby, use **Steam Overlay / Friends → Join Game** (or press **Ctrl+Shift+I** in-game to open the invite dialog, **Ctrl+Shift+H** to re-host), and open **Network / LAN** in-game to see and join your friends. Your configured FPS cap stays active in multiplayer. All players in a match must have Steam P2P enabled and match on LAA vs stock to avoid version/CRC mismatches. Use `--no-steam-p2p` to disable it.
 - **Trouble starting a game** — close the game, use **Restore original** and compare with the unmodified version. Copy any log or CSV you need before restoring. The manager removes its own diagnostic files during a restore.
 
 ## Command line
@@ -53,11 +56,15 @@ Run from the extracted folder. These examples use PowerShell. Piping to `Out-Str
 .\SageFramePacer.exe --game ra3 --fps 144 | Out-String
 .\SageFramePacer.exe --game uprising --fps Unlimited --stats | Out-String
 .\SageFramePacer.exe --game tw --fps 73 | Out-String
+.\SageFramePacer.exe --game tw --fps 60 --laa | Out-String
+.\SageFramePacer.exe --game tw --fps 60 --laa --steam-p2p | Out-String
+.\SageFramePacer.exe --game tw --fps 60 --no-steam-p2p | Out-String
+.\SageFramePacer.exe --game tw --fps 60 --no-laa | Out-String
 .\SageFramePacer.exe --game kw --dir "D:\Games\Command and Conquer 3 - Kane's Wrath" --verify | Out-String
 .\SageFramePacer.exe --game ra3 --remove | Out-String
 ```
 
-`--dir` overrides Steam detection for that command. `--verify` checks the selected game and reports stock or installed status. `--fps` writes both the cap and CSV preference. Include `--stats` on each change to keep diagnostics enabled. `0` is an alias for Unlimited. Invalid input and conflicts return a nonzero exit code.
+`--dir` overrides Steam detection for that command. `--verify` checks the selected game and reports stock or installed status (plus `(4GB LAA)` / `(Steam P2P)` if enabled). `--fps` writes the cap, CSV, LAA, and Steam P2P preferences. Include `--stats` on each change to keep diagnostics enabled. `--laa` enables the opt-in 4 GB Large Address Aware flag on the game executable; `--no-laa` reverts it to stock. `--steam-p2p` enables Steam Friends P2P matchmaking on RA3, TW and KW (rejected on Uprising); `--no-steam-p2p` disables it. Omitting paired flags preserves the current state. `0` is an alias for Unlimited. Invalid input and conflicts return a nonzero exit code.
 
 ## Building from source
 

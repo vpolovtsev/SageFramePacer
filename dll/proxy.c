@@ -125,6 +125,21 @@ static void run_patches(void)
     }
 }
 
+typedef BOOL(WINAPI *SetDpiCtxFn)(HANDLE);
+typedef BOOL(WINAPI *SetDpiAwareFn)(void);
+
+static void enable_dpi_awareness(void)
+{
+    HMODULE user32 = LoadLibraryW(L"user32.dll");
+    SetDpiCtxFn set_ctx;
+    SetDpiAwareFn set_aware;
+    if (!user32) return;
+    set_ctx = (SetDpiCtxFn)GetProcAddress(user32, "SetProcessDpiAwarenessContext");
+    if (set_ctx && (set_ctx((HANDLE)-4) || set_ctx((HANDLE)-3))) return;
+    set_aware = (SetDpiAwareFn)GetProcAddress(user32, "SetProcessDPIAware");
+    if (set_aware) set_aware();
+}
+
 static void __cdecl on_entry(void)
 {
     DWORD old;
@@ -137,6 +152,7 @@ static void __cdecl on_entry(void)
         VirtualProtect(entry, 5, old, &old);
         FlushInstructionCache(GetCurrentProcess(), entry, 5);
     }
+    enable_dpi_awareness();
     run_patches();
 }
 

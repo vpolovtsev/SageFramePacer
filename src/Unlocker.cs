@@ -27,11 +27,19 @@ static class Program
             try { err = D3DHook.Install(dir, PfxSlack(patchFps)); } catch (Exception e) { err = e.Message; }
             AppendLog(dir, err == null ? "particle shaders: hooked\r\n" : "particle shaders: not hooked, " + err + "\r\n");
         }
+        if (r == 1 && enableSteamP2P && patchGame != null && patchGame.HasMultiplayer)
+        {
+            string p2pErr;
+            try { p2pErr = SteamP2PRuntime.Install(dir, patchGame); } catch (Exception e) { p2pErr = e.Message; }
+            if (p2pErr != null) AppendLog(dir, "steam p2p: install error, " + p2pErr + "\r\n");
+        }
         return r;
     }
 
     static int patchFps;   // for the particle shader edit, set by ApplyPatches
     static bool clockFixed;   // the effect clock runs at real speed (PatchClock)
+    static Game patchGame;
+    static bool enableSteamP2P;
 
     // how far past its lifetime a gpu particle stays
     static float PfxSlack(int fps) { return clockFixed ? 1f - 15f / fps : 1f - 30f / fps; }
@@ -85,8 +93,11 @@ static class Program
             string ini = Path.Combine(dir, Game.Settings);
             Options options = Options.Read(ini);
             Game game = options.Game;
+            patchGame = game;
+            enableSteamP2P = options.SteamP2P;
             byte[] bytes = File.ReadAllBytes(exe);
-            if (!game.Matches(exe, bytes) || Process.GetCurrentProcess().MainModule.BaseAddress.ToInt64() != ImageBase)
+            bool laa;
+            if (!game.Matches(exe, bytes, out laa) || Process.GetCurrentProcess().MainModule.BaseAddress.ToInt64() != ImageBase)
                 throw new NotSupportedException("Unsupported build of " + game.Title);
             byte[] img = MapImage(bytes);
             uint render = FindRenderFps(img);
@@ -99,7 +110,7 @@ static class Program
             CommitGameTiming(img);
             timing.StartSettingsMonitor();
             WriteLog(dir, DateTime.Now + "  SageFramePacer " + Version + "  " + game.Title + " " + game.Version +
-                "  FPS=" + FrameRate.Format(options.Cap) + "\r\n" + found + "\r\n" + patched + "\r\n");
+                "  FPS=" + FrameRate.Format(options.Cap) + (laa ? "  LAA=on" : "") + "\r\n" + found + "\r\n" + patched + "\r\n");
             return 1;
         }
         catch (Exception e)
@@ -160,6 +171,10 @@ static class Program
         ClockSites clock = FindClockAdvance(img, render);
         TurretSite turretSite = FindTurretInterp(img);
         ToppleSite topple = FindTopple(img);
+        uint d3dPresent = FindUnique(img, Cnc3EndScenePattern);
+        uint d3dResSwp = FindUnique(img, Cnc3SetDeviceResSwpPattern);
+        Cnc3ResetSite d3dReset = FindCnc3ResetDevice(img);
+        uint d3dMode = FindUnique(img, Cnc3FindDisplayModePattern);
 
         if (pfxSite == 0 && fx.PfxSite != 0) { pfxSite = fx.PfxSite; pfxSim = fx.PfxSim; }   // tw / kw
         // for the log: which fixes this exe has, so reports from unknown builds say what's missing
@@ -169,7 +184,8 @@ static class Program
             new { n = "anim2d", ok = anim2d.Count > 0 }, new { n = "models", ok = modelStep != 0 }, new { n = "particles", ok = pfxSite != 0 },
             new { n = "fades", ok = fades.Count > 0 || fx.Fades.Count > 0 },
             new { n = "camsteps", ok = fx.CameraStep != 0 }, new { n = "fxframes", ok = fx.Frame5.Count > 0 }, new { n = "throb", ok = fx.Throb != 0 },
-            new { n = "shake", ok = fx.Shake != 0 }, new { n = "traillock", ok = trailLock != 0 }, new { n = "sway", ok = sway != null || sway3 != null }, new { n = "stream", ok = stream != 0 }, new { n = "audio", ok = audioSlot != 0 }, new { n = "floattext", ok = floatText != null }, new { n = "fpsframes", ok = fpsFrames.Count > 0 }, new { n = "blinks", ok = blinks.Sites.Count > 0 }, new { n = "tint", ok = blinks.Tint.Count > 0 }, new { n = "modeltimer", ok = blinks.TimerUpdate != 0 }, new { n = "glow", ok = glow != null }, new { n = "pfxcull", ok = pfxCull != null }, new { n = "clock", ok = clock != null }, new { n = "radarfade", ok = radarFade != null }, new { n = "drawfade", ok = drawFade.Count > 0 }, new { n = "fxdelays", ok = elapsed.Count > 0 }, new { n = "pulse", ok = pulse != null }, new { n = "turrets", ok = turretSite != null }, new { n = "topple", ok = topple != null }, new { n = "tracers", ok = tracers != null }, new { n = "envgate", ok = envUpdate != 0 } };
+            new { n = "shake", ok = fx.Shake != 0 }, new { n = "traillock", ok = trailLock != 0 }, new { n = "sway", ok = sway != null || sway3 != null }, new { n = "stream", ok = stream != 0 }, new { n = "audio", ok = audioSlot != 0 }, new { n = "floattext", ok = floatText != null }, new { n = "fpsframes", ok = fpsFrames.Count > 0 }, new { n = "blinks", ok = blinks.Sites.Count > 0 }, new { n = "tint", ok = blinks.Tint.Count > 0 }, new { n = "modeltimer", ok = blinks.TimerUpdate != 0 }, new { n = "glow", ok = glow != null }, new { n = "pfxcull", ok = pfxCull != null }, new { n = "clock", ok = clock != null }, new { n = "radarfade", ok = radarFade != null }, new { n = "drawfade", ok = drawFade.Count > 0 }, new { n = "fxdelays", ok = elapsed.Count > 0 }, new { n = "pulse", ok = pulse != null }, new { n = "turrets", ok = turretSite != null }, new { n = "topple", ok = topple != null }, new { n = "tracers", ok = tracers != null }, new { n = "envgate", ok = envUpdate != 0 },
+            new { n = "d3dpresent", ok = d3dPresent != 0 }, new { n = "d3dres", ok = d3dResSwp != 0 }, new { n = "d3dreset", ok = d3dReset != null }, new { n = "d3dmode", ok = d3dMode != 0 } };
         found = "found: " + string.Join(" ", have.Where(h => h.ok).Select(h => h.n)) + " | missing: " + string.Join(" ", have.Where(h => !h.ok).Select(h => h.n));
 
         if (!sched || limiter == 0 || clock == null || sites.Count == 0)
@@ -239,6 +255,10 @@ static class Program
         if (elapsed.Count > 0) PatchElapsedSites(img, elapsed, (uint)mem + FrameRuntime.MeasuredRate, (uint)mem + 0x1500);   // +1500h..+1560h
         if (radarFade != null) PatchRadarFade(radarFade, (uint)mem, (uint)mem + 0x14A0);   // +14A0h..+1500h
         if (envUpdate != 0) { uint cl = FindClient(img); if (cl != 0) PatchEnvGate(envUpdate, cl, (uint)mem, (uint)mem + 0x1800); }   // +1800h..+1840h
+        if (d3dPresent != 0) PatchCnc3EndScene(d3dPresent);
+        if (d3dResSwp != 0) Write(d3dResSwp + 0x12, new byte[] { 0x00 });
+        if (d3dReset != null) PatchCnc3ResetDevice(d3dReset, (uint)mem + 0x1880);   // +1880h..+18D0h
+        if (d3dMode != 0) Write(d3dMode + 0x0D, new byte[] { 0x00 });
         if (modelStep != 0) Redirect(new List<uint> { modelStep }, (uint)mem + 0x10);   // 1/fps instead of 1/30
         if (pfxSite != 0) ThrottleParticles(pfxSite, pfxSim, (uint)mem, (uint)mem + 8, (uint)mem + 0x40);
         clockFixed = clock != null;
@@ -281,7 +301,15 @@ static class Program
             (topple != null ? " | topple " + hex(new[] { topple.Hook }) : "") +
 
             " | fx " + hex(fx.Frame5.Concat(new[] { fx.TracerUpdate, fx.CameraStep, fx.LaserStep, fx.Throb, fx.Shake })) +
-            (fx.Fades.Count > 0 ? " | cnc3 fades " + hex(fx.Fades.Concat(new[] { fx.PulseSet, fx.PulseUpdate })) : "");
+            (fx.Fades.Count > 0 ? " | cnc3 fades " + hex(fx.Fades.Concat(new[] { fx.PulseSet, fx.PulseUpdate })) : "") +
+            (d3dPresent != 0 || d3dResSwp != 0 || d3dReset != null || d3dMode != 0
+                ? " | d3d4k " + hex(new[] {
+                    d3dPresent != 0 ? d3dPresent + 0x5C : 0,
+                    d3dResSwp != 0 ? d3dResSwp + 0x12 : 0,
+                    d3dReset != null ? d3dReset.Site + 0x07 : 0,
+                    d3dReset != null ? d3dReset.Site + 0x50 : 0,
+                    d3dMode != 0 ? d3dMode + 0x0D : 0 })
+                : "");
 
     }
 
@@ -1881,6 +1909,65 @@ static class Program
         Write(s.Guard + 16, u(cacheStub - (s.Guard + 20)));
     }
 
+    // tw/kw: D3D9 4K & fullscreen stability fixes
+    const string Cnc3EndScenePattern = "A1 ?? ?? ?? ?? 8B 08 53 53 53 53 50 FF 51 44 FF 05 ?? ?? ?? ?? 3B C3 7C 0E FF 05 ?? ?? ?? ?? 88 1D ?? ?? ?? ?? EB 07 C6 05 ?? ?? ?? ?? 01 3D 68 08 76 88 75 27 A1 ?? ?? ?? ?? 8B 08 50 FF 51 0C 3D 69 08 76 88 75 09 6A 01 E8 ?? ?? ?? ?? EB 16 68 C8 00 00 00 E8 ?? ?? ?? ?? EB 0A 3B C3 74 07 50 E8 ?? ?? ?? ?? 59";
+    const string Cnc3SetDeviceResSwpPattern = "FF 15 ?? ?? ?? ?? 8B 45 FC 2B 45 F4 39 5D 18 75 10 6A 03 50 8B 45 F8 2B 45 F0 50 53 53 6A FF EB 0D 6A 06 50 8B 45 F8 2B 45 F0 50 53 53 53 FF 35 ?? ?? ?? ?? FF 15 ?? ?? ?? ?? 6A 01 E8";
+    const string Cnc3ResetDevicePattern = "A1 ?? ?? ?? ?? 8B 08 68 ?? ?? ?? ?? 50 FF 51 40 FF 05 ?? ?? ?? ?? FF 05 ?? ?? ?? ?? 8B F0 3B F3 0F 84 96 00 00 00 53 68 ?? ?? ?? ?? 8D 4D F0 E8 ?? ?? ?? ?? 56 E8 ?? ?? ?? ?? 50 8D 4D F0 E8 ?? ?? ?? ?? 68 ?? ?? ?? ?? 8D 4D F0 E8 ?? ?? ?? ?? 83 3D ?? ?? ?? ?? 32 7C 3C 6A 01 89 1D ?? ?? ?? ?? E8";
+    const string Cnc3FindDisplayModePattern = "83 3E 16 75 1F A1 ?? ?? ?? ?? 8B 08 6A 01 6A 15 6A 16 6A 01 6A 00 50 FF 51 24 85 C0 75 06 C7 07 15 00 00 00";
+
+    class Cnc3ResetSite { public uint Site, PpAddr, FailCnt, CleanupVa; }
+
+    static Cnc3ResetSite FindCnc3ResetDevice(byte[] img)
+    {
+        uint site = FindUnique(img, Cnc3ResetDevicePattern);
+        if (site == 0) return null;
+        Func<uint, uint> dw = va => BitConverter.ToUInt32(img, (int)(va - ImageBase));
+        uint pp = dw(site + 0x08);
+        uint fail = dw(site + 0x18);
+        if (dw(site + 0x52) != fail || dw(site + 0x5D) != fail) return null;
+        uint cleanup = site + 0x95;
+        int co = (int)(cleanup - ImageBase);
+        if (!(img[co] == 0x8D && img[co + 1] == 0x4D && img[co + 2] == 0xF0)) return null;
+        return new Cnc3ResetSite { Site = site, PpAddr = pp, FailCnt = fail, CleanupVa = cleanup };
+    }
+
+    static void PatchCnc3EndScene(uint site)
+    {
+        // Replace: cmp eax,ebx / je +7 / push eax / call D3D_ERROR
+        // With:    test eax,eax / jns +7 (skip pop ecx) / jmp -0x2D (lost-device recovery) / nop x4
+        Write(site + 0x5C, new byte[] { 0x85, 0xC0, 0x79, 0x07, 0xEB, 0xD3, 0x90, 0x90, 0x90, 0x90 });
+    }
+
+    static void PatchCnc3ResetDevice(Cnc3ResetSite r, uint stubVa)
+    {
+        uint stub1 = stubVa, stub2 = stubVa + 0x20;
+        // Stub 1: clear PP.FullScreen_RefreshRateInHz (offset 0x30) before Device->Reset(pp)
+        var s1 = new Asm(stub1);
+        s1.E(0xC7, 0x05); s1.D(r.PpAddr + 0x30); s1.D(0);
+        s1.E(0x68); s1.D(r.PpAddr);
+        s1.E(0x50, 0xFF, 0x51, 0x40, 0xC3);
+        Write(stub1, s1.Done(0x20));
+        var patch1 = new List<byte> { 0xE8 };
+        patch1.AddRange(BitConverter.GetBytes(stub1 - ((r.Site + 0x07) + 5)));
+        patch1.AddRange(new byte[] { 0x90, 0x90, 0x90, 0x90 });
+        Write(r.Site + 0x07, patch1.ToArray());
+
+        // Stub 2: reset fail counter (ebx == 0), sleep 20 ms, and continue to cleanupVa (never fatal abort at 50)
+        IntPtr sleepPtr = GetProcAddress(GetModuleHandle("kernel32.dll"), "Sleep");
+        var s2 = new Asm(stub2);
+        s2.E(0x89, 0x1D); s2.D(r.FailCnt);
+        if (sleepPtr != IntPtr.Zero)
+        {
+            s2.E(0x6A, 0x14, 0xB8); s2.D(unchecked((uint)sleepPtr.ToInt32())); s2.E(0xFF, 0xD0);
+        }
+        s2.Rel(0xE9, r.CleanupVa);
+        Write(stub2, s2.Done(0x30));
+        var patch2 = new List<byte> { 0xE9 };
+        patch2.AddRange(BitConverter.GetBytes(stub2 - ((r.Site + 0x50) + 5)));
+        patch2.AddRange(new byte[] { 0x90, 0x90, 0x90, 0x90 });
+        Write(r.Site + 0x50, patch2.ToArray());
+    }
+
     // tw/kw: the same vehicle sway as ra3
     const string Cnc3SwayPattern = "8B 0D ?? ?? ?? ?? 8B 01 53 FF 50 78 8B D8 39 9E ?? ?? 00 00 74 ?? 8B 8F ?? ?? 00 00 E8 ?? ?? ?? ?? 89 98 ?? ?? 00 00 8B 46 04 8B 40 04 8B 40";
 
@@ -2155,6 +2242,8 @@ static class Program
 
     [DllImport("kernel32.dll")] static extern bool FlushInstructionCache(IntPtr h, IntPtr addr, UIntPtr size);
     [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr GetModuleHandle(string name);
+    [DllImport("kernel32.dll", CharSet = CharSet.Ansi)] static extern IntPtr GetProcAddress(IntPtr module, string proc);
 }
 
 // particle vertex shader edit
@@ -2439,6 +2528,8 @@ static class D3DHook
     [DllImport("kernel32.dll")] static extern IntPtr VirtualAlloc(IntPtr addr, UIntPtr size, uint type, uint protect);
     [DllImport("kernel32.dll")] static extern bool FlushInstructionCache(IntPtr h, IntPtr addr, UIntPtr size);
     [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr GetModuleHandle(string name);
+    [DllImport("kernel32.dll", CharSet = CharSet.Ansi)] static extern IntPtr GetProcAddress(IntPtr module, string proc);
     [DllImport("kernel32.dll")] static extern bool VirtualProtect(IntPtr addr, UIntPtr size, uint protect, out uint old);
 }
 

@@ -42,7 +42,7 @@ namespace SageFramePacer
             if (args.Length == 1 && (args[0] == "--help" || args[0] == "/?"))
             {
                 output.WriteLine("SageFramePacer --list | --version");
-                output.WriteLine("SageFramePacer --game GAME [--dir FOLDER] --fps 30..1000|Unlimited [--stats]");
+                output.WriteLine("SageFramePacer --game GAME [--dir FOLDER] --fps 30..1000|Unlimited [--stats] [--laa|--no-laa] [--steam-p2p|--no-steam-p2p]");
                 output.WriteLine("SageFramePacer --game GAME [--dir FOLDER] --verify|--remove");
                 output.WriteLine("GAME is ra3, uprising, tw or kw. Omit --dir to find the Steam install.");
                 return 0;
@@ -62,6 +62,7 @@ namespace SageFramePacer
                             installation.Verify();
                             var state = installation.Inspect();
                             status = state.Conflict ?? (state.NeedsRepair ? "Repair needed" : state.Installed ? FrameRate.Format(state.Cap) : "Stock");
+                            if (state.Conflict == null) status += FormatTags(state);
                         }
                         catch (Exception error) { status = error.Message; }
                     }
@@ -71,11 +72,16 @@ namespace SageFramePacer
             }
 
             string id = null, folder = null, fps = null;
-            bool stats = false, remove = false, verify = false;
+            bool stats = false, remove = false, verify = false, enableLaa = false, disableLaa = false;
+            bool enableP2P = false, disableP2P = false;
             for (int i = 0; i < args.Length; i++)
             {
                 string flag = args[i];
                 if (flag == "--stats" && !stats) stats = true;
+                else if (flag == "--laa" && !enableLaa && !disableLaa) enableLaa = true;
+                else if (flag == "--no-laa" && !disableLaa && !enableLaa) disableLaa = true;
+                else if (flag == "--steam-p2p" && !enableP2P && !disableP2P) enableP2P = true;
+                else if (flag == "--no-steam-p2p" && !disableP2P && !enableP2P) disableP2P = true;
                 else if (flag == "--remove" && !remove) remove = true;
                 else if (flag == "--verify" && !verify) verify = true;
                 else if (flag == "--game" && id == null && i + 1 < args.Length) id = args[++i];
@@ -83,7 +89,8 @@ namespace SageFramePacer
                 else if (flag == "--fps" && fps == null && i + 1 < args.Length) fps = args[++i];
                 else throw new ArgumentException("Invalid or repeated option " + flag + ". See --help.");
             }
-            if ((remove ? 1 : 0) + (verify ? 1 : 0) + (fps != null ? 1 : 0) != 1 || (fps == null && stats))
+            if ((remove ? 1 : 0) + (verify ? 1 : 0) + (fps != null ? 1 : 0) != 1 ||
+                (fps == null && (stats || enableLaa || disableLaa || enableP2P || disableP2P)))
                 throw new ArgumentException("Use exactly one of --fps, --verify or --remove. See --help.");
 
             Game game = Game.ById(id);
@@ -94,8 +101,9 @@ namespace SageFramePacer
                 InstallState state = target.Inspect();
                 if (state.Conflict != null) throw new IOException(state.Conflict);
                 if (state.NeedsRepair) throw new InvalidDataException(InstallState.RepairMessage);
-                output.WriteLine("{0} {1} verified. {2}", game.Title, game.Version,
-                    state.Installed ? "FPS = " + FrameRate.Format(state.Cap) : "Stock");
+                output.WriteLine("{0} {1} verified. {2}{3}", game.Title, game.Version,
+                    state.Installed ? "FPS = " + FrameRate.Format(state.Cap) : "Stock",
+                    FormatTags(state));
             }
             else if (remove)
             {
@@ -105,10 +113,22 @@ namespace SageFramePacer
             else
             {
                 int cap = FrameRate.Parse(fps);
-                target.Apply(cap, stats);
-                output.WriteLine("{0} FPS = {1}. Applied to this installation.", game.Title, FrameRate.Format(cap));
+                bool? laa = enableLaa ? (bool?)true : disableLaa ? (bool?)false : null;
+                bool? p2p = enableP2P ? (bool?)true : disableP2P ? (bool?)false : null;
+                target.Apply(cap, stats, laa, p2p);
+                var updated = target.Inspect();
+                output.WriteLine("{0} FPS = {1}{2}. Applied to this installation.", game.Title, FrameRate.Format(cap),
+                    FormatTags(updated));
             }
             return 0;
+        }
+
+        static string FormatTags(InstallState state)
+        {
+            if (state.LargeAddressAware && state.SteamP2P) return " (4GB LAA, Steam P2P)";
+            if (state.LargeAddressAware) return " (4GB LAA)";
+            if (state.SteamP2P) return " (Steam P2P)";
+            return "";
         }
     }
 }

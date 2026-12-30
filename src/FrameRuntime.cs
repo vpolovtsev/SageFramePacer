@@ -165,6 +165,7 @@ namespace SageFramePacer
                 SetFloat(0xC04 + 8 * i, zoomC[i] * (1 - factor) / (1 - m));
             }
             if (applied.Stats) Sample(now);
+            try { SteamP2PRuntime.Tick(); } catch { }
             return unchecked((uint)((now - start) * 3000 / Stopwatch.Frequency + 1));
         }
 
