@@ -2,14 +2,16 @@
 
 Set the render cap independently for **Red Alert 3**, **Uprising**, **Tiberium Wars** and **Kane's Wrath**. Choose a preset, type any whole number from **30 to 1000 FPS**, or select **Unlimited**. You can change the cap while playing. The simulation keeps its own timing.
 
-[Download the Windows beta](https://github.com/vpolovtsev/SageFramePacer/releases/download/v0.2.0-beta.1/SageFramePacer-0.2.0-beta.1-windows.zip) · [Release notes and SHA-256](https://github.com/vpolovtsev/SageFramePacer/releases/tag/v0.2.0-beta.1) · [Playtest results](docs/Testing.md) · [Timing design](docs/Timing.md)
+**Zoom out farther in single-player.** Choose **1×** (original), **1.25×** or **1.5×** per game. The normal starting view stays the same. Scroll down during play to use the extra range.
+
+[Download the Windows beta](https://github.com/vpolovtsev/SageFramePacer/releases/download/v0.2.0-beta.2/SageFramePacer-0.2.0-beta.2-windows.zip) · [Release notes and SHA-256](https://github.com/vpolovtsev/SageFramePacer/releases/tag/v0.2.0-beta.2) · [Playtest results](docs/Testing.md) · [Timing design](docs/Timing.md)
 
 ## Getting started
 
 1. Close the game. Extract the ZIP and open **SageFramePacer.exe**. The manager is portable and can live outside Steam. This community beta is unsigned. Its matching source is included in the ZIP.
 2. Select the game in the sidebar. Check the detected Steam folder or click **Browse** and choose the game's top-level folder.
-3. Set **Frame rate cap** and click **Apply cap**. Start the game from Steam as usual. The manager can be closed.
-4. To adjust the cap during a match, reopen the manager, select the same game and click **Save changes**. Give the game about half a second to pick up the change. Each game saves its own cap.
+3. Set **Frame rate cap** and **Maximum zoom out**. Click **Apply settings** for a new install or **Save changes** to upgrade an existing patch. Repeat for each game. Start the game from Steam as usual. You can close the manager.
+4. To change the cap or zoom during play, reopen the same version of the manager, select the game and click **Save changes**. Allow about half a second, then use the mouse wheel or zoom keys. When lowering the limit, the next zoom input brings the camera within range.
 
 To uninstall, close the game, select it in the manager and click **Restore original**. Repeat for each patched game. Choosing **30** keeps the patch installed with an exact 30 FPS cap.
 
@@ -30,17 +32,19 @@ The games share a frame scheduler. Each build needs its own compatibility profil
 
 ## What to expect
 
+- **Maximum zoom out** multiplies the map's camera limit. A fresh installation or an older settings file starts at 1×. The patch keeps the original limit in network sessions. Wider views can show the map boundary or reduce FPS on busy maps.
 - **60 FPS** is a good starting point. Choose your screen's refresh rate or a cap your PC can sustain. If a 144 Hz screen runs at 144 FPS, one frame takes about 6.94 ms. Arbitrary values such as 73 and 119 also work.
 - **Unlimited** removes the patch's wait. GPU load and power consumption can rise considerably. VSync, driver frame limits and the workload can still cap the result. Presentation FPS can exceed the number of frames your monitor shows.
 - The simulation runs in its original groups of updates. Camera motion and interpolated models can draw more frequently. Individual sprites and other effects authored at 30 Hz can still step at 30 Hz. An abrupt FPS change may briefly affect a few older frame-counted effects.
 
 ## Files, updates and troubleshooting
 
-The patch adds files next to the game executable. The original game files stay intact. Red Alert 3 and Uprising load `d3d9.dll`. The C&C3 games load `dinput8.dll`. Every install also gets `SageFramePacer.Runtime.dll` and `SageFramePacer.ini`. At startup the runtime writes `SageFramePacer.log`. Optional diagnostics add `SageFramePacer.csv` in the same folder.
+The patch adds files next to the game executable. Zoom and FPS changes leave the executable intact. The optional 4 GB setting is described below. Red Alert 3 and Uprising load `d3d9.dll`. The C&C3 games load `dinput8.dll`. Every install also gets `SageFramePacer.Runtime.dll` and `SageFramePacer.ini`. At startup the runtime writes `SageFramePacer.log`. Optional diagnostics add `SageFramePacer.csv` in the same folder.
 
 - **Unsupported executable** means the file differs from the tested build. Check the game and version. Restore any previous patch before trying another build.
 - **Existing mod or changed DLL** means the manager found a conflicting file. It leaves that file alone. Use the original mod's removal instructions or test on a clean copy.
-- **Repair needed** means the manager recognizes an incomplete installation. Close the game and click **Repair**. For a new version, close the game and apply the cap from the new manager.
+- **Repair needed** means the manager recognizes an incomplete installation. Close the game and click **Repair**. For an upgrade, close the game and save settings from the new manager.
+- **Zoom unchanged** — check that the game was closed for the initial upgrade, then scroll down in single-player. The startup log lists `zoom` and `farplane` for compatible cameras and `wheel` for the two C&C3 games. Choosing 1× restores the map limit.
 - **Still at 30 FPS** — check `SageFramePacer.log` after starting the game. Confirm the correct game folder, VSync and any external limiter. To measure game time alongside FPS, enable the CSV checkbox and save. See [interpreting diagnostics](docs/Testing.md#reading-the-csv).
 - **4K and fullscreen stability** — the drop-in proxy enables process DPI awareness on all four games so scaled 4K displays (125%–200% DPI) do not virtualize window or cursor metrics. On Tiberium Wars and Kane's Wrath, the runtime also fixes fullscreen D3D9 bugs in memory (`End_Scene` crashing on non-fatal `Present()` statuses, `Set_Device_Resolution` failing to resize the fullscreen window before `Reset()`, `Reset_Device` keeping a stale refresh rate and aborting after 50 failed retries, and `Find_Display_Mode` checking windowed mode in fullscreen). Check `SageFramePacer.log` for `d3dpresent d3dres d3dreset d3dmode`.
 - **4 GB memory patch (opt-in LAA)** — the original game executables stay untouched on disk by default. For heavier 4K setups, you can opt in to Large Address Aware (4 GB virtual address space) with the checkbox in the manager or `--laa`. The manager updates the PE32 flag and checksum atomically, verifies both stock and LAA builds (including pre-existing NTCore 4GB patches), and restores the exact stock executable on **Restore original** / `--remove` if SageFramePacer applied the flag. Use `--no-laa` to revert to the stock executable while keeping the patch installed.
@@ -53,7 +57,9 @@ Run from the extracted folder. These examples use PowerShell. Piping to `Out-Str
 
 ```powershell
 .\SageFramePacer.exe --list | Out-String
-.\SageFramePacer.exe --game ra3 --fps 144 | Out-String
+.\SageFramePacer.exe --game ra3 --fps 144 --zoom 1.5 | Out-String
+.\SageFramePacer.exe --game kw --zoom 1.25 | Out-String
+.\SageFramePacer.exe --game tw --zoom 1 | Out-String
 .\SageFramePacer.exe --game uprising --fps Unlimited --stats | Out-String
 .\SageFramePacer.exe --game tw --fps 73 | Out-String
 .\SageFramePacer.exe --game tw --fps 60 --laa | Out-String
@@ -64,7 +70,11 @@ Run from the extracted folder. These examples use PowerShell. Piping to `Out-Str
 .\SageFramePacer.exe --game ra3 --remove | Out-String
 ```
 
-`--dir` overrides Steam detection for that command. `--verify` checks the selected game and reports stock or installed status (plus `(4GB LAA)` / `(Steam P2P)` if enabled). `--fps` writes the cap, CSV, LAA, and Steam P2P preferences. Include `--stats` on each change to keep diagnostics enabled. `--laa` enables the opt-in 4 GB Large Address Aware flag on the game executable; `--no-laa` reverts it to stock. `--steam-p2p` enables Steam Friends P2P matchmaking on RA3, TW and KW (rejected on Uprising); `--no-steam-p2p` disables it. Omitting paired flags preserves the current state. `0` is an alias for Unlimited. Invalid input and conflicts return a nonzero exit code.
+`--dir` overrides Steam detection for that command. `--verify` reports the installation status and any enabled extras. Invalid input and conflicts return a nonzero exit code.
+
+- `--zoom 1`, `--zoom 1.25` or `--zoom 1.5` changes only the maximum camera distance when used alone. It preserves the cap, diagnostics, LAA and Steam P2P settings. A new installation defaults to 60 FPS.
+- `--fps` leaves the saved zoom limit in place. Include `--stats` with each FPS change to keep CSV logging enabled. `0` is an alias for Unlimited.
+- `--laa` and `--no-laa` control the 4 GB flag. `--steam-p2p` and `--no-steam-p2p` control matchmaking on the three multiplayer games. Omitting those flags preserves the current choices.
 
 ## Building from source
 

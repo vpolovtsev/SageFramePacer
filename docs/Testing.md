@@ -1,12 +1,28 @@
 # Single-player validation
 
+## Camera range in 0.2.0-beta.2
+
+Tested in separate Windows Steam copies at 1280 × 720 with Steam P2P disabled. Skirmishes covered all four games. These checks focus on player-controlled views. Network play and every campaign camera have not been validated.
+
+| Build | Check | Result |
+| --- | --- | --- |
+| Red Alert 3 1.13 and Uprising 1.1 | Start at the original limit, raise it during a skirmish and scroll out | Both showed a wider view. These playtests preceded the final terrain adjustment. |
+| Tiberium Wars 1.10 | On Barstow Badlands, zoom to 1.5×, then click just south of the two bridges on the minimap | The dark band that cut across the distant ground disappeared. Switching back to 1× and 144 FPS took effect without a restart. |
+| Kane's Wrath 1.3 | Repeat the bridge check at 1.5× and 60 FPS | Both bridges, the central ridge and distant ground remained visible. |
+
+Both C&C3 skirmishes accepted mouse-wheel input on a display to the left of the primary monitor. To repeat the clipping check, keep the camera inside the map. Look for a continuous strip of terrain above the distant Tiberium fields. The normal dark border outside the map can still appear when panning near an edge.
+
+The optional `build\Tests.exe --steam` suite checks the camera profiles on local executable copies, including altered camera, session, far-plane and mouse-wheel references. It also tests that a zoom-only edit preserves other settings.
+
+## Earlier frame pacing measurements
+
 **0.1.0-beta.1 · 15 December 2026**
 
 These are observations on one Windows 11 PC running other applications. They show how gameplay timing behaved as presentation rates changed. They are not minimum hardware requirements or performance guarantees.
 
 The tests used separate copies of the four unmodified Steam releases, launched windowed at 1280 × 720 with audio disabled. Red Alert 3 and Uprising played skirmish replays. Tiberium Wars and Kane's Wrath ran live skirmishes on Barstow Badlands. Each game stayed open as its cap changed. The runtime DLL's modification time stayed the same.
 
-## Measurements
+### Measurement method
 
 [PresentMon](https://github.com/GameTechDev/PresentMon) 2.6.1 measured presentation calls to Direct3D. Each sample lasted about 15 seconds for Red Alert 3, 14 for Uprising and 12 for either C&C3 title. FPS is the number of presentation intervals divided by the time between the first and last calls. Median and P99 are the 50th and 99th percentiles of those frame intervals in milliseconds. Higher FPS can improve motion and responsiveness, but the actual display refresh rate determines how many frames reach the viewer.
 

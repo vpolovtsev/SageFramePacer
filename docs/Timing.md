@@ -28,11 +28,21 @@ The game still decides whether to advance client time. `ArtClock` derives whole 
 
 A few older effects measure durations in rendered frames. `DrawRate` estimates actual draws over short windows for those conversions. A sudden rate change can temporarily affect the appearance of an existing effect. The estimate has no role in simulation dispatch or frame pacing.
 
+## Camera distance
+
+The **Maximum zoom out** setting scales the upper limit returned by the map. The wheel and key steps still follow the game's timing rules. Red Alert 3 and Uprising use one maximum lookup. Tiberium Wars and Kane's Wrath read the limit separately for comparison and assignment. Both reads must agree. The original limit stays in effect when a network session is present.
+
+The ordinary tactical camera's 1800-unit far plane can cut through distant terrain at 1.5×. When the camera rises above the original maximum, the runtime scales the far plane by the actual height divided by that maximum. This preserves normal depth precision closer to the ground. The separate 4500-unit path in Kane's Wrath stays unchanged.
+
+On a monitor left of or above the primary screen, Windows can send negative wheel coordinates. The two C&C3 games now read signed positions during both the window bounds check and conversion to client space. Both Red Alert titles already handle signed coordinates.
+
+The camera changes require unique matches for the limit, session check and associated camera transform. The C&C3 checks also verify that both wheel handlers use the same window. If a check fails, the optional camera changes are skipped together. The startup log records which sites matched.
+
 ## Installation and live changes
 
 The manager checks the selected executable's name and SHA-256 before installing. The adapter loads inside the matching game at startup. The runtime checks the executable again, maps its expected layout, and validates the affected timing sites together before applying the game-specific plan in memory. It leaves the on-disk game file alone. Other mods that adjust the same timing are unsupported.
 
-The INI includes the game ID, cap, CSV flag and hashes of the two installed DLLs. The manager saves a new INI atomically when the same binaries are already installed. A background thread checks for changes twice a second. The next render callback replaces its presentation schedule and statistics interval while keeping the simulation, visual phase and game clock running. An invalid edit leaves the prior valid setting active.
+The INI records the game ID, cap, zoom, CSV flag, LAA ownership, Steam P2P preference and both installed DLL hashes. Missing `Zoom` means 1×. When the same binaries are installed, the manager replaces the settings file atomically. A background thread checks for changes twice a second. The next render callback applies a zoom-only change without resetting frame deadlines, the clock or the CSV sample. An invalid live edit leaves the prior valid settings active.
 
 The installation manager checks for conflicting files, stages replacements, and removes the adapter first during a restore. It can remove its own unchanged files even after the game executable has been updated.
 
@@ -46,4 +56,4 @@ The installation manager checks for conflicting files, stages replacements, and 
 | `src/FrameRuntime.cs` | Per-frame updates, live settings and optional CSV |
 | `src/SteamP2P.cs` | Virtual LAN over Valve SDR and Steam Friends P2P matchmaking |
 | `src/Unlocker.cs` and `dll/proxy.c` | Verified game adapters and original engine integration |
-| `tests/Tests.cs` | Clock, configuration, rollback and Steam-copy tests |
+| `tests/Tests.cs` | Clock, camera profile, configuration, rollback and Steam-copy tests |
