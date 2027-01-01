@@ -6,7 +6,7 @@ using System.Runtime.InteropServices;
 [assembly: AssemblyDescription("Independent render pacing for four Windows SAGE games")]
 [assembly: AssemblyProduct("Sage Frame Pacer")]
 [assembly: AssemblyVersion("0.2.0.0")]
-[assembly: AssemblyFileVersion("0.2.0.1")]
+[assembly: AssemblyFileVersion("0.2.0.2")]
 [assembly: AssemblyInformationalVersion(SageFramePacer.Release.Version)]
 [assembly: ComVisible(false)]
 
@@ -14,6 +14,6 @@ namespace SageFramePacer
 {
     internal static class Release
     {
-        public const string Version = "0.2.0-beta.1";
+        public const string Version = "0.2.0-beta.2";
     }
 }

@@ -15,7 +15,7 @@ namespace SageFramePacer
         readonly Button[] tabs = new Button[Game.All.Length];
         readonly Label title, version, result, summary;
         readonly TextBox folder;
-        readonly ComboBox rate;
+        readonly ComboBox rate, zoom;
         readonly Button apply, restore;
         readonly CheckBox stats, laa, steamP2p;
         int current;
@@ -53,7 +53,7 @@ namespace SageFramePacer
                 tab.Click += delegate { ShowGame(index); };
                 tabs[i] = tab;
             }
-            AddText(rail, "The cap is saved separately\r\nfor each game.", 22, 473, 206, 54, 10,
+            AddText(rail, "Settings are saved\r\nseparately for each game.", 22, 473, 206, 54, 10,
                     Color.FromArgb(188, 202, 220), false);
 
             title = AddText(this, "", 273, 23, 493, 37, 18, Ink, true);
@@ -70,18 +70,27 @@ namespace SageFramePacer
             rate = new ComboBox { DropDownStyle = ComboBoxStyle.DropDown, AccessibleName = "Frame rate cap",
                                   MaxDropDownItems = 13, Font = new Font("Segoe UI", 12), MaxLength = 12 };
             rate.Items.AddRange(new object[] { "30", "60", "75", "90", "100", "120", "144", "165", "180", "240", "360", "480", "Unlimited" });
-            Place(this, rate, 278, 214, 155, 34);
-            AddText(this, "Choose a preset, type 30–1000 FPS,\r\nor select Unlimited.", 452, 204, 307, 52, 10, Muted, false);
+            Place(this, rate, 278, 214, 210, 34);
+            AddText(this, "30–1000 FPS or Unlimited", 276, 248, 224, 23, 9, Muted, false);
+
+            AddText(this, "Maximum zoom out", 517, 186, 242, 23, 10, Ink, true);
+            zoom = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, AccessibleName = "Maximum zoom out",
+                                  Font = new Font("Segoe UI", 12) };
+            foreach (float factor in CameraZoom.Presets)
+                zoom.Items.Add(CameraZoom.Format(factor) + "×" + (factor == CameraZoom.Original ? "  (original)" : ""));
+            Place(this, zoom, 519, 214, 241, 34);
+            AddText(this, "Single-player only", 517, 248, 240, 23, 9, Muted, false);
+
             stats = new CheckBox { Text = "Record frame rate and game timing to CSV", ForeColor = Ink };
-            Place(this, stats, 278, 267, 478, 30);
-            laa = new CheckBox { Text = "Enable 4 GB memory patch (LAA; modifies game EXE, helps 4K)", ForeColor = Ink };
-            Place(this, laa, 278, 298, 484, 30);
+            Place(this, stats, 278, 279, 478, 28);
+            laa = new CheckBox { Text = "Enable 4 GB memory patch (LAA changes the game EXE)", ForeColor = Ink };
+            Place(this, laa, 278, 308, 484, 28);
             steamP2p = new CheckBox { Text = "Enable Steam Friends P2P matchmaking (Network/LAN)", ForeColor = Ink };
-            Place(this, steamP2p, 278, 329, 484, 30);
+            Place(this, steamP2p, 278, 337, 484, 28);
             summary = AddText(this, "", 276, 372, 482, 30, 10, Ink, true);
             result = AddText(this, "", 276, 402, 484, 68, 10, Muted, false);
             restore = AddButton(this, "Restore original", 278, 482, 167, 42, Color.FromArgb(231, 238, 248), Ink);
-            apply = AddButton(this, "Apply cap", 566, 482, 194, 42, Blue, Color.White);
+            apply = AddButton(this, "Apply settings", 566, 482, 194, 42, Blue, Color.White);
             restore.Visible = false;
             restore.Click += delegate { Save(true); };
             apply.Click += delegate { Save(false); };
@@ -142,10 +151,11 @@ namespace SageFramePacer
             folder.Text = folders[index];
             folder.SelectionStart = 0;
             folder.ScrollToCaret();
-            rate.Enabled = stats.Enabled = laa.Enabled = steamP2p.Enabled = restore.Enabled = apply.Enabled = false;
+            rate.Enabled = zoom.Enabled = stats.Enabled = laa.Enabled = steamP2p.Enabled = restore.Enabled = apply.Enabled = false;
             restore.Visible = false;
-            apply.Text = "Apply cap";
+            apply.Text = "Apply settings";
             rate.Text = "60";
+            zoom.SelectedIndex = 0;
             stats.Checked = false;
             laa.Checked = false;
             steamP2p.Checked = false;
@@ -164,21 +174,23 @@ namespace SageFramePacer
                 if (!state.CanApply) throw new IOException(state.Conflict);
                 restore.Visible = restore.Enabled = state.Installed;
                 install.Verify();
-                rate.Enabled = stats.Enabled = laa.Enabled = true;
+                rate.Enabled = zoom.Enabled = stats.Enabled = laa.Enabled = true;
                 steamP2p.Enabled = Selected.HasMultiplayer;
                 rate.Text = FrameRate.Format(state.Cap);
+                zoom.SelectedIndex = Array.IndexOf(CameraZoom.Presets, state.Zoom);
                 stats.Checked = state.Stats;
                 laa.Checked = state.LargeAddressAware;
                 steamP2p.Checked = Selected.HasMultiplayer && state.SteamP2P;
-                apply.Text = state.Installed ? "Save changes" : "Apply cap";
+                apply.Text = state.Installed ? "Save changes" : "Apply settings";
                 summary.ForeColor = state.Installed ? Good : Ink;
                 summary.Text = (state.Installed
                     ? "Installed   /   " + (state.Cap == 0 ? "Unlimited" : rate.Text + " FPS")
                     : "Original game timing")
+                    + (state.Zoom != CameraZoom.Original ? "   ·   " + CameraZoom.Format(state.Zoom) + "× zoom" : "")
                     + (state.LargeAddressAware ? "   ·   4 GB LAA" : "")
                     + (state.SteamP2P ? "   ·   Steam P2P" : "");
                 result.Text = state.Installed
-                    ? "You can change the cap during play. Close the game before restoring the original timing."
+                    ? "You can change the cap and zoom during play. Scroll out in a single-player game to use the extra range."
                     : "Close the game to install. Start it normally afterward. VSync or a driver cap can still limit FPS.";
                 if (state.NeedsRepair)
                 {
@@ -217,10 +229,10 @@ namespace SageFramePacer
                 var install = new Installation(Selected, folder.Text);
                 if (remove) install.Restore();
                 else install.Apply(FrameRate.Parse(rate.Text), stats.Checked, laa.Checked,
-                                   Selected.HasMultiplayer ? (bool?)steamP2p.Checked : false);
+                                   Selected.HasMultiplayer && steamP2p.Checked, CameraZoom.Presets[zoom.SelectedIndex]);
                 ShowGame(current);
                 result.Text = remove ? "The patch has been removed. Launch the game as usual."
-                                     : "Saved. The cap also updates during play. VSync and driver settings can still limit FPS.";
+                                     : "Saved. Use the mouse wheel in a single-player game to zoom in or out within the new range.";
                 result.ForeColor = Good;
             }
             catch (Exception e) { ShowError(e); }

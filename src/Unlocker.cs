@@ -1,6 +1,6 @@
 // SAGE Unlocked - TheeHorse 2026
 // GPL v3 or later, see LICENSE. https://github.com/TheeHorse/SAGE-Unlocked
-// Modified for SageFramePacer in 2026. See docs/Timing.md.
+// Modified for SageFramePacer in 2026–2027. See docs/Timing.md.
 using SageFramePacer;
 using System;
 using System.Collections.Generic;
@@ -110,7 +110,7 @@ static class Program
             CommitGameTiming(img);
             timing.StartSettingsMonitor();
             WriteLog(dir, DateTime.Now + "  SageFramePacer " + Version + "  " + game.Title + " " + game.Version +
-                "  FPS=" + FrameRate.Format(options.Cap) + (laa ? "  LAA=on" : "") + "\r\n" + found + "\r\n" + patched + "\r\n");
+                "  FPS=" + FrameRate.Format(options.Cap) + "  Zoom=" + CameraZoom.Format(options.Zoom) + (laa ? "  LAA=on" : "") + "\r\n" + found + "\r\n" + patched + "\r\n");
             return 1;
         }
         catch (Exception e)
@@ -148,6 +148,7 @@ static class Program
         if (schedSite != null) FindFastForward(img, schedSite);
         bool sched = schedSite != null;
         HeldCamera held = FindHeldCamera(img);
+        ZoomSites zoom = FindZoomSites(img, patchGame);
         Cnc3Fx fx = FindCnc3Fx(img, modelStep);
         TracerSites tracers = FindTracers(img);   // tw/kw
 
@@ -180,6 +181,7 @@ static class Program
         // for the log: which fixes this exe has, so reports from unknown builds say what's missing
         var have = new[] {
             new { n = "sched", ok = schedSite != null }, new { n = "ffwd", ok = schedSite != null && schedSite.FfGlobal != 0 }, new { n = "scroll", ok = scrollSlot != 0 }, new { n = "camerakeys", ok = held != null },
+            new { n = "zoom", ok = zoom != null },
             new { n = "interp", ok = interpWindow.Count > 0 }, new { n = "limiter", ok = limiter != 0 }, new { n = "construction", ok = unpack != 0 },
             new { n = "anim2d", ok = anim2d.Count > 0 }, new { n = "models", ok = modelStep != 0 }, new { n = "particles", ok = pfxSite != 0 },
             new { n = "fades", ok = fades.Count > 0 || fx.Fades.Count > 0 },
@@ -225,6 +227,7 @@ static class Program
         if (fades.Count > 0) PatchFadeFrameReads(img, fades, (uint)mem, (uint)mem + 0x440);
         if (scrollSlot != 0) PatchScrollBy(scrollSlot, scrollFunc, fps, (uint)mem + 0x4F0, (uint)mem + 0x4F8, (uint)mem + 0x3C0);
         if (interpWindow.Count > 0) PatchInterpWindow(interpWindow);
+        if (zoom != null) PatchZoomLimit(img, zoom, (uint)mem + FrameRuntime.MaxZoomFactor, (uint)mem + 0x1900);
         if (held != null) PatchHeldCamera(img, held, fps, (uint)mem + 0xC00, (uint)mem + 0xC40);
         PatchScheduler(img, schedSite, (uint)mem, (uint)mem, true);
         DisableWholeMsLimiter(limiter, limiterRA3);
@@ -286,6 +289,8 @@ static class Program
             (schedSite != null ? " | sched " + hex(new[] { schedSite.Advance, schedSite.Exit }) : "") +
             (modeCheckFn != 0 ? " | newtick " + hex(new[] { modeCheckFn }) : "") +
             (schedSite != null && schedSite.FfGlobal != 0 ? " | ffwd 0x" + schedSite.FfGlobal.ToString("X") + "+" + schedSite.FfOff.ToString("X") : "") +
+            (zoom != null ? " | zoom " + hex(zoom.MaxReads) + " | farplane " + hex(new[] { zoom.FarPlane }) : "") +
+            (zoom != null && zoom.Cnc3 ? " | wheel " + hex(new[] { zoom.WheelBounds, zoom.WheelPosition }) : "") +
             (held != null ? " | camerakeys " + hex(new[] { held.ZoomIn, held.ZoomOut, held.Rotate }) : "") +
             (trailLock != 0 ? " | traillock " + hex(new[] { trailLock }) : "") +
             (sway != null ? " | sway " + hex(new[] { sway.Guard }) : "") + (sway3 != null ? " | sway " + hex(new[] { sway3.Guard }) : "") +
@@ -598,6 +603,139 @@ static class Program
         s.Add(0xE9); s.AddRange(u(func - (stubVa + (uint)s.Count + 4)));              // jmp scrollBy
         Write(stubVa, s.ToArray());
         Write(slot, u(stubVa));
+    }
+
+    // Camera distance is independent of the rate-corrected wheel / key steps below.
+    // RA3's clamp and session guard are adapted from TheeHorse's SAGE Unlocked.
+    // TW/KW inline the clamp, reading the maximum once for comparison and a
+    // second time for assignment. Both reads must return the same scaled value.
+    internal sealed class ZoomSites
+    {
+        public uint[] MaxReads;
+        public int Length;
+        public uint Network, FarPlane, WheelBounds, WheelPosition;
+        public bool Cnc3;
+    }
+
+    const string ZoomClampRa3 = "8B 96 FC 26 00 00 8B 42 04 57 8D BE FC 26 00 00 8B CF FF D0 8B 17 8B 02 51 8B CF D9 1C 24 FF D0";
+    const string ZoomClampCnc3 = "8D BE B8 24 00 00 8B 07 8B CF FF 10 D9 46 40 D9 C9 DF F1 DD D8 76 09 8B 07 8B CF FF 10 D9 5E 40 " +
+                                 "8B 07 8B CF FF 50 04 D9 46 40 DF F1 DD D8 76 0A 8B 07 8B CF FF 50 04 D9 5E 40 5F";
+    const string SessionChecks = "0F 84 ?? ?? ?? ?? 80 3D ?? ?? ?? ?? 00 0F 85 ?? ?? ?? ?? 80 3D ?? ?? ?? ?? 00 0F 85";
+
+    // The ordinary tactical camera uses a far plane of 1800 world units.
+    // Kane's Wrath also has a 4500-unit path for some views. Leave that alone.
+    const string FarPlaneRa3 = "F3 0F 10 46 34 F3 0F 59 05 ?? ?? ?? ?? 83 EC 08 8D BE 1C 01 00 00 F3 0F 11 44 24 04 D9 1C 24";
+    const string FarPlaneTw = "F3 0F 10 80 70 09 00 00 F3 0F 59 05 ?? ?? ?? ?? 51 51 8B 8B 08 01 00 00 F3 0F 11 44 24 04 D9 1C 24 E8";
+    const string FarPlaneKw = "D9 05 ?? ?? ?? ?? D9 C9 DF F1 DD D8 76 0A F3 0F 10 05 ?? ?? ?? ?? EB 08 F3 0F 10 05 ?? ?? ?? ?? " +
+                              "A1 ?? ?? ?? ?? D9 05 ?? ?? ?? ?? F3 0F 10 88 70 09 00 00 51 51 8B 8B 08 01 00 00 F3 0F 59 C8 F3 0F 11 4C 24 04 D9 1C 24 E8";
+
+    // C&C3 decodes the same WM_MOUSEWHEEL coordinates twice. Its bounds
+    // check and ScreenToClient call both need signed virtual desktop pixels.
+    // RA3 and Uprising already sign-extend these coordinates.
+    const string WheelBoundsCnc3 = "8B 75 14 8D 45 F0 50 FF 35 ?? ?? ?? ?? 0F B7 DE C1 EE 10 FF 15 ?? ?? ?? ?? " +
+                                   "3B 5D F0 7C ?? 3B 5D F8 7F ?? 3B 75 F4 7C ?? 3B 75 FC 7F ??";
+    const string WheelPositionCnc3 = "0F B7 C7 89 45 F0 8D 45 F0 50 FF 35 ?? ?? ?? ?? C1 EF 10 89 7D F4 FF 15 ?? ?? ?? ?? " +
+                                     "8B 45 FC C1 E8 10 0F BF C0 89 46 0C";
+
+    internal static ZoomSites FindZoomSites(byte[] img, Game game)
+    {
+        bool cnc3 = game.Id == "tw" || game.Id == "kw";
+        uint clamp = FindUnique(img, cnc3 ? ZoomClampCnc3 : ZoomClampRa3);
+        uint check = FindUnique(img, (cnc3 ? "8B 3D ?? ?? ?? ?? 85 FF " : "8B 35 ?? ?? ?? ?? 3B F5 ") + SessionChecks);
+        if (clamp == 0 || check == 0) return null;
+
+        // Confirm the network singleton is loaded again after the player count
+        // check. If either reference is absent or ambiguous leave the view alone.
+        int offset = (int)(check - ImageBase), reload = offset + (cnc3 ? 0x47 : 0x49);
+        uint net = BitConverter.ToUInt32(img, offset + 2);
+        if ((net & 3) != 0 || net < ImageBase + TextEnd(img) || net - ImageBase > img.Length - 4 ||
+            img[reload] != 0x8B || img[reload + 1] != 0x0D || BitConverter.ToUInt32(img, reload + 2) != net)
+            return null;
+        bool kw = game.Id == "kw";
+        uint depth = FindUnique(img, kw ? FarPlaneKw : cnc3 ? FarPlaneTw : FarPlaneRa3);
+        if (depth == 0) return null;
+        uint far = depth + (kw ? 24u : cnc3 ? 8u : 5u);
+        // The setter calls this same view's camera transform after clamping.
+        uint call = clamp + (cnc3 ? 0x61u : 0x5Fu);
+        int c = (int)(call - ImageBase);
+        if (img[c] != 0xE8 || call + 5 + BitConverter.ToInt32(img, c + 1) != far - (kw ? 0x48 : cnc3 ? 0x26 : 0x53) ||
+            FloatAt(img, BitConverter.ToUInt32(img, (int)(far - ImageBase + 4))) != 1800f) return null;
+        uint bounds = 0, position = 0;
+        if (cnc3)
+        {
+            bounds = FindUnique(img, WheelBoundsCnc3);
+            position = FindUnique(img, WheelPositionCnc3);
+            if (bounds == 0 || position == 0 ||
+                BitConverter.ToUInt32(img, (int)(bounds - ImageBase + 9)) !=
+                BitConverter.ToUInt32(img, (int)(position - ImageBase + 12))) return null;
+        }
+        return new ZoomSites {
+            MaxReads = cnc3 ? new[] { clamp + 32, clamp + 48 } : new[] { clamp + 10 },
+            Length = cnc3 ? 7 : 10,
+            Network = net, FarPlane = far, Cnc3 = cnc3,
+            WheelBounds = bounds, WheelPosition = position
+        };
+    }
+
+    static void PatchZoomLimit(byte[] img, ZoomSites zoom, uint factor, uint stub)
+    {
+        // Replay the original argument-free virtual getter. Its result is in
+        // ST(0). The session check runs on every input, including after leaving
+        // a skirmish for a network match in the same process.
+        uint normalMax = stub + 0xA0;
+        Write(normalMax, new byte[4]);
+        var s = new Asm(stub);
+        s.E(img.Skip((int)(zoom.MaxReads[0] - ImageBase)).Take(zoom.Length).ToArray());
+        s.E(0xC7, 0x05); s.D(normalMax); s.D(0);             // no extension by default
+        s.E(0x83, 0x3D); s.D(zoom.Network); s.E(0x00);        // cmp [network], 0
+        s.J(0x75, "original");
+        s.E(0x81, 0x3D); s.D(factor); s.D(0x3F800000);      // original 1.0 setting
+        s.J(0x74, "original");
+        s.E(0xD9, 0x15); s.D(normalMax);                     // fst [normalMax], keep ST(0)
+        s.E(0xD8, 0x0D); s.D(factor);                        // fmul [maxZoomFactor]
+        s.L("original");
+        s.E(0xC3);
+        Write(stub, s.Done(0x40));
+        foreach (uint site in zoom.MaxReads) CallAtZoomSite(site, zoom.Length, stub);
+
+        // Only extend the far plane while above the map's original maximum.
+        // Scale with actual distance, including intermediate wheel steps. A
+        // smaller near/far ratio at normal zoom would cost depth precision.
+        uint depth = stub + 0x40;
+        var d = new Asm(depth);
+        d.E(img.Skip((int)(zoom.FarPlane - ImageBase)).Take(8).ToArray()); // original XMM0
+        d.E(0x50);                                            // save eax
+        d.E(0xA1); d.D(normalMax);
+        d.E(0x85, 0xC0); d.J(0x7E, "done");                  // no positive limit recorded
+        d.E(0x83, 0x3D); d.D(zoom.Network); d.E(0); d.J(0x75, "done");
+        // Height and zoom-limited flag live at [ebx+40h/44h] on TW/KW
+        // and [esi+44h/48h] on RA3. Skip unlimited scripted cameras.
+        byte view = zoom.Cnc3 ? (byte)0x43 : (byte)0x46;
+        byte height = zoom.Cnc3 ? (byte)0x40 : (byte)0x44;
+        d.E(0x80, (byte)(view | 0x38), (byte)(height + 4), 0); d.J(0x74, "done");
+        d.E(0x39, view, height); d.J(0x7E, "done");           // positive float bits sort by height
+        d.E(0xF3, 0x0F, 0x5E, 0x05); d.D(normalMax);          // divss xmm0, [normalMax]
+        d.E(0xF3, 0x0F, 0x59, view, height);                  // mulss xmm0, [view+height]
+        d.L("done");
+        d.E(0x58, 0xC3);
+        Write(depth, d.Done(0x60));
+        CallAtZoomSite(zoom.FarPlane, 8, depth);
+
+        if (zoom.Cnc3)
+        {
+            Write(zoom.WheelBounds + 14, new byte[] { 0xBF });    // movsx ebx, si
+            Write(zoom.WheelBounds + 17, new byte[] { 0xFE });    // sar esi, 16
+            Write(zoom.WheelPosition + 1, new byte[] { 0xBF });   // movsx eax, di
+            Write(zoom.WheelPosition + 17, new byte[] { 0xFF });  // sar edi, 16
+        }
+    }
+
+    static void CallAtZoomSite(uint site, int length, uint target)
+    {
+        var call = new Asm(site);
+        call.Rel(0xE8, target);
+        while (call.B.Count < length) call.E(0x90);
+        Write(site, call.Done(length));
     }
 
     // held camera keys
@@ -2070,7 +2208,7 @@ static class Program
     }
 
     // exe file -> memory layout
-    static byte[] MapImage(byte[] file)
+    internal static byte[] MapImage(byte[] file)
     {
         int pe = BitConverter.ToInt32(file, 0x3C), n = BitConverter.ToUInt16(file, pe + 6), opt = pe + 24;
         int secs = opt + BitConverter.ToUInt16(file, pe + 20);

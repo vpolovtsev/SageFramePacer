@@ -371,16 +371,17 @@ namespace SageFramePacer
         public const string Header = "; SageFramePacer 1";
         public readonly Game Game;
         public readonly int Cap;
+        public readonly float Zoom;
         public readonly bool Stats;
         public readonly bool LargeAddressAware;
         public readonly bool SteamP2P;
 
-        Options(Game game, int cap, bool stats, bool largeAddressAware, bool steamP2P)
+        Options(Game game, int cap, float zoom, bool stats, bool largeAddressAware, bool steamP2P)
         {
-            Game = game; Cap = cap; Stats = stats; LargeAddressAware = largeAddressAware; SteamP2P = steamP2P;
+            Game = game; Cap = cap; Zoom = zoom; Stats = stats; LargeAddressAware = largeAddressAware; SteamP2P = steamP2P;
         }
 
-        internal static string Value(string[] lines, string key)
+        internal static string Value(string[] lines, string key, string fallback = "")
         {
             foreach (string line in lines)
             {
@@ -388,7 +389,13 @@ namespace SageFramePacer
                 if (split > 0 && line.Substring(0, split).Trim().Equals(key, StringComparison.OrdinalIgnoreCase))
                     return line.Substring(split + 1).Trim();
             }
-            return "";
+            return fallback;
+        }
+
+        // Older installations predate the camera setting and keep the original distance.
+        internal static float ReadZoom(string[] lines)
+        {
+            return CameraZoom.Parse(Value(lines, "Zoom", "1"));
         }
 
         internal static string[] ReadLines(string ini)
@@ -407,9 +414,34 @@ namespace SageFramePacer
             string[] lines = ReadLines(ini);
             if (lines.Length == 0 || lines[0] != Header) throw new InvalidDataException("Unrecognized settings file.");
             Game game = Game.ById(Value(lines, "Game"));
-            return new Options(game, FrameRate.Parse(Value(lines, "FPS")),
+            return new Options(game, FrameRate.Parse(Value(lines, "FPS")), ReadZoom(lines),
                                Value(lines, "Stats") == "1", Value(lines, "LAA") == "1",
                                game.HasMultiplayer && Value(lines, "SteamP2P") == "1");
+        }
+    }
+
+    internal static class CameraZoom
+    {
+        // Higher values can expose the far edge of the terrain on uneven maps.
+        public const float Original = 1f;
+        public static readonly float[] Presets = { Original, 1.25f, 1.5f };
+        const string Help = "Choose 1, 1.25 or 1.5 for maximum zoom out.";
+
+        public static float Parse(string value)
+        {
+            switch ((value ?? "").Trim())
+            {
+                case "1": case "1.0": case "1.00": return Original;
+                case "1.25": return 1.25f;
+                case "1.5": case "1.50": return 1.5f;
+                default: throw new ArgumentException(Help);
+            }
+        }
+
+        public static string Format(float value)
+        {
+            if (Array.IndexOf(Presets, value) < 0) throw new ArgumentException(Help);
+            return value.ToString("0.##", CultureInfo.InvariantCulture);
         }
     }
 

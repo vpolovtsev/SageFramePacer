@@ -15,6 +15,7 @@ namespace SageFramePacer
         public bool Installed, Stats, NeedsRepair, LargeAddressAware, ManagedLargeAddressAware, SteamP2P;
         public const string RepairMessage = "Some patch files or settings are missing or invalid. Close the game and apply a cap again to repair.";
         public int Cap = 60;
+        public float Zoom = CameraZoom.Original;
         public string Conflict;
         public bool CanApply { get { return Conflict == null; } }
     }
@@ -96,6 +97,8 @@ namespace SageFramePacer
                                         || (state.ManagedLargeAddressAware && !state.LargeAddressAware);
                     try { state.Cap = FrameRate.Parse(Options.Value(lines, "FPS")); }
                     catch (ArgumentException) { state.NeedsRepair = true; }
+                    try { state.Zoom = Options.ReadZoom(lines); }
+                    catch (ArgumentException) { state.NeedsRepair = true; }
                 }
             }
             else if (File.Exists(adapter) || File.Exists(module))
@@ -115,31 +118,24 @@ namespace SageFramePacer
                                                game.Title + " " + game.Version + ".");
         }
 
-        public void Apply(int cap, bool stats)
-        {
-            Apply(cap, stats, null, null);
-        }
-
-        public void Apply(int cap, bool stats, bool? laa)
-        {
-            Apply(cap, stats, laa, null);
-        }
-
-        public void Apply(int cap, bool stats, bool? laa, bool? steamP2P)
+        // Resolve omitted options under the installation lock so a zoom-only edit
+        // preserves the latest frame rate, diagnostics and multiplayer settings.
+        public void Apply(int? cap, bool? stats, bool? laa = null, bool? steamP2P = null, float? zoom = null)
         {
             if (steamP2P == true && !game.HasMultiplayer)
                 throw new ArgumentException(game.Title + " is single-player only and does not support Steam P2P matchmaking.");
-            FrameRate.Parse(FrameRate.Format(cap));
+            if (cap.HasValue) FrameRate.Parse(FrameRate.Format(cap.Value));
+            if (zoom.HasValue) CameraZoom.Format(zoom.Value);
             Verify();
             byte[] native = Resource(game.Adapter), managed = Resource(Game.Module);
-            Change(cap, stats, laa, steamP2P, native, managed);
+            Change(cap, stats, laa, steamP2P, zoom, native, managed);
         }
 
         public void Restore()
         {
             // After a Steam update the executable hash may have changed. Restore
             // only cares about the identity of the patch's own files.
-            Change(0, false, null, null, null, null);
+            Change(null, null, null, null, null, null, null);
         }
 
         void EnsureGameNotRunning()
@@ -155,7 +151,7 @@ namespace SageFramePacer
                 }
         }
 
-        void Change(int cap, bool stats, bool? laa, bool? steamP2P, byte[] native, byte[] managed)
+        void Change(int? cap, bool? stats, bool? laa, bool? steamP2P, float? zoom, byte[] native, byte[] managed)
         {
             bool remove = native == null;
             using (var gate = new Mutex(false, @"Local\SageFramePacer-" + game.Id))
@@ -202,7 +198,8 @@ namespace SageFramePacer
                     bool targetP2P = game.HasMultiplayer && (steamP2P.HasValue ? steamP2P.Value : state.SteamP2P);
 
                     byte[] settings = Encoding.ASCII.GetBytes(string.Join("\r\n", Options.Header, "Game=" + game.Id,
-                        "FPS=" + FrameRate.Format(cap), "Stats=" + (stats ? "1" : "0"),
+                        "FPS=" + FrameRate.Format(cap ?? state.Cap), "Stats=" + ((stats ?? state.Stats) ? "1" : "0"),
+                        "Zoom=" + CameraZoom.Format(zoom ?? state.Zoom),
                         "LAA=" + (managedLaa ? "1" : "0"),
                         "SteamP2P=" + (targetP2P ? "1" : "0"),
                         "AdapterSHA256=" + Game.Hash(native),

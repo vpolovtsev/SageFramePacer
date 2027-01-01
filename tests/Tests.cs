@@ -33,6 +33,69 @@ internal static class Tests
             Check(FrameRate.Parse(FrameRate.Format(fps)) == fps, "cap round trip");
     }
 
+    static void ZoomSettings()
+    {
+        foreach (float factor in CameraZoom.Presets)
+            Check(CameraZoom.Parse(CameraZoom.Format(factor)) == factor, "zoom round trip");
+        Check(CameraZoom.Parse(" 1.50 ") == 1.5f && CameraZoom.Parse("1.0") == CameraZoom.Original, "decimal zoom");
+        foreach (string value in new[] { null, "", "0", "-1", "1,5", "1.24999999", "1.6", "2", "1e0", "NaN", "Infinity" })
+            Throws<ArgumentException>(() => CameraZoom.Parse(value), "accepted invalid zoom " + value);
+        foreach (float value in new[] { 0f, 1.3f, 1.75f, float.NaN, float.PositiveInfinity })
+            Throws<ArgumentException>(() => CameraZoom.Format(value), "saved invalid zoom");
+        foreach (string[] invalid in new[] {
+            new[] { "--zoom" }, new[] { "--zoom", "1", "--zoom", "1.25" },
+            new[] { "--zoom", "1.5", "--remove" }, new[] { "--zoom", "1", "--verify" }
+        })
+            Throws<ArgumentException>(() => Manager.Run(new[] { "--game", "ra3" }.Concat(invalid).ToArray(), TextWriter.Null),
+                                      "accepted conflicting zoom arguments");
+    }
+
+    // Resolve the real camera path in an isolated, verified image, without running it.
+    static void ZoomProfile(Game game, string exe)
+    {
+        byte[] img = Program.MapImage(File.ReadAllBytes(exe));
+        var profile = Program.FindZoomSites(img, game);
+        bool cnc3 = game.Id == "tw" || game.Id == "kw";
+        Check(profile != null && profile.Network != 0, "missing camera or session guard for " + game.Id);
+        Check(profile.MaxReads.Length == (cnc3 ? 2 : 1) && profile.Length == (cnc3 ? 7 : 10), "camera layout");
+        const int imageBase = 0x400000;
+        var first = img.Skip((int)profile.MaxReads[0] - imageBase).Take(profile.Length).ToArray();
+        foreach (uint site in profile.MaxReads)
+        {
+            int off = (int)site - imageBase;
+            Check(first.SequenceEqual(img.Skip(off).Take(profile.Length)), "inconsistent maximum getters");
+            img[off] ^= 1;
+            Check(Program.FindZoomSites(img, game) == null, "accepted changed zoom getter");
+            img[off] ^= 1;
+        }
+        Check((profile.WheelPosition != 0 && profile.WheelBounds != 0) == cnc3, "wheel coordinate profile");
+        if (cnc3)
+        {
+            int offset = (int)profile.WheelBounds + 9 - imageBase;
+            img[offset] ^= 4;
+            Check(Program.FindZoomSites(img, game) == null, "accepted mismatched wheel windows");
+            img[offset] ^= 4;
+        }
+        int depth = (int)profile.FarPlane - imageBase;
+        Check(profile.Cnc3 == cnc3 && depth > 0, "camera depth profile");
+        img[depth] ^= 1;
+        Check(Program.FindZoomSites(img, game) == null, "accepted broken far clip reference");
+        img[depth] ^= 1;
+        // A changed second load, an unaligned pair and a missing singleton must
+        // all disable the optional camera modification. Never change the file.
+        byte[] net = BitConverter.GetBytes(profile.Network);
+        var offsets = new System.Collections.Generic.List<int>();
+        for (int i = 0; i < img.Length - 4; ++i)
+            if (img[i] == net[0] && BitConverter.ToUInt32(img, i) == profile.Network) offsets.Add(i);
+        foreach (int off in offsets)
+            if (off >= 2 && img[off - 2] == 0x8B && img[off - 1] == 0x0D) img[off] ^= 4;
+        Check(Program.FindZoomSites(img, game) == null, "accepted mismatched network guard");
+        foreach (int off in offsets) img[off] = (byte)(net[0] ^ 1);
+        Check(Program.FindZoomSites(img, game) == null, "accepted misaligned session address");
+        foreach (int off in offsets) Array.Clear(img, off, 4);
+        Check(Program.FindZoomSites(img, game) == null, "accepted missing network guard");
+    }
+
     static void Clocks()
     {
         const long freq = 10000019L;
@@ -115,6 +178,14 @@ internal static class Tests
                 "AdapterSHA256=" + Game.Hash(File.ReadAllBytes(adapter)) });
             Check(app.Inspect().Installed && app.Inspect().Stats && app.Inspect().Cap == 0, "reading installed settings");
             string ini = File.ReadAllText(config);
+            Check(Options.Read(config).Zoom == CameraZoom.Original && app.Inspect().Zoom == CameraZoom.Original,
+                  "legacy config changed the original zoom");
+            foreach (string value in new[] { "", "1.75", "abc", "NaN" })
+            {
+                File.WriteAllText(config, ini + "Zoom=" + value + "\r\n");
+                Throws<ArgumentException>(() => Options.Read(config), "accepted malformed live zoom");
+                Check(app.Inspect().NeedsRepair && app.Inspect().Cap == 0, "invalid zoom changed the cap");
+            }
             foreach (string cap in new[] { "30", "73", "144", "1000", "Unlimited" })
             {
                 byte[] settings = Encoding.ASCII.GetBytes(ini.Replace("FPS=Unlimited", "FPS=" + cap));
@@ -259,6 +330,7 @@ internal static class Tests
             File.Copy(Path.Combine(original, game.RelativeExe), exe);
             File.SetAttributes(exe, FileAttributes.Normal);
             if (LargeAddressAware.IsEnabled(exe)) LargeAddressAware.SetFlag(game, exe, false);
+            ZoomProfile(game, exe);
             var app = new Installation(game, folder);
             string[] target = { "--dir", folder, "--game", game.Id };
             Action<string[]> run = args => Check(Manager.Run(target.Concat(args).ToArray(), TextWriter.Null) == 0, "CLI error");
@@ -271,8 +343,20 @@ internal static class Tests
             string ini = Path.Combine(dir, Game.Settings);
             using (var hold = File.Open(module, FileMode.Open, FileAccess.Read, FileShare.Read))
             {
+                Check(Options.Read(ini).Zoom == CameraZoom.Original, "fresh install changed the camera");
+                run(new[] { "--zoom", "1.5" });
+                var zoomed = Options.Read(ini);
+                Check(zoomed.Zoom == 1.5f && zoomed.Cap == 144 && zoomed.Stats, "zoom-only edit changed FPS or CSV");
+                var before = File.ReadAllText(ini);
+                Throws<ArgumentException>(() => run(new[] { "--zoom", "1.6" }), "accepted unsafe limit");
+                Check(File.ReadAllText(ini) == before, "invalid input changed settings");
                 run(new[] { "--fps", "73" });
                 Check(Options.Read(ini).Cap == 73 && !Options.Read(ini).Stats, "live edit failed");
+                Check(Options.Read(ini).Zoom == 1.5f && app.Inspect().Zoom == 1.5f, "cap edit lost zoom");
+                run(new[] { "--fps", "120", "--zoom", "1.25" });
+                Check(Options.Read(ini).Cap == 120 && app.Inspect().Zoom == 1.25f, "combined zoom and cap");
+                run(new[] { "--zoom", "1" });
+                Check(Options.Read(ini).Zoom == CameraZoom.Original, "failed to restore default zoom");
                 run(new[] { "--fps", "Unlimited" });
                 Check(Options.Read(ini).Cap == FrameRate.Unlimited, "unlimited failed");
             }
@@ -286,6 +370,8 @@ internal static class Tests
             {
                 run(new[] { "--fps", "73" });
                 Check(Options.Read(ini).Cap == 73 && app.Inspect().LargeAddressAware, "live edit with LAA failed");
+                run(new[] { "--zoom", "1.25" });
+                Check(Options.Read(ini).Zoom == 1.25f && app.Inspect().ManagedLargeAddressAware, "zoom lost LAA");
             }
             run(new[] { "--fps", "60", "--no-laa" });
             Check(Game.Hash(File.ReadAllBytes(exe)) == game.Sha256 && !app.Inspect().LargeAddressAware, "LAA disable did not restore exact stock exe");
@@ -318,6 +404,8 @@ internal static class Tests
                 {
                     run(new[] { "--fps", "75" });
                     Check(Options.Read(ini).Cap == 75 && Options.Read(ini).SteamP2P, "live edit lost Steam P2P");
+                    run(new[] { "--zoom", "1.5" });
+                    Check(Options.Read(ini).SteamP2P && app.Inspect().Zoom == 1.5f, "zoom lost P2P");
                     run(new[] { "--fps", "60", "--no-steam-p2p" });
                     Check(!app.Inspect().SteamP2P && !Options.Read(ini).SteamP2P, "Steam P2P disable failed");
                 }
@@ -463,6 +551,7 @@ internal static class Tests
         try
         {
             Rates();
+            ZoomSettings();
             Clocks();
             LaaUnit(root.FullName);
             SteamP2PUnit();

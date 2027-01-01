@@ -12,6 +12,7 @@ namespace SageFramePacer
     {
         internal const int DeltaMs = 0x1A00, TickCount = 0x1A04, Step30 = 0x1A08;
         internal const int ArtFrame = 0x1A0C, ArtCeil = 0x1A10, ArtChanged = 0x1A14, MeasuredRate = 0x1A18;
+        internal const int MaxZoomFactor = 0x1A1C;
         // The engine needs a nonzero denominator for startup conversions.
         // Only FrameSchedule controls the actual frame deadline.
         internal const int ReferenceRate = 240;
@@ -89,7 +90,8 @@ namespace SageFramePacer
                     if (last == seen) continue;
                     Options update = Options.Read(ini);
                     Options prior = requested;
-                    if (update.Game == prior.Game && (update.Cap != prior.Cap || update.Stats != prior.Stats))
+                    if (update.Game == prior.Game && (update.Cap != prior.Cap || update.Stats != prior.Stats ||
+                                                      update.Zoom != prior.Zoom))
                         requested = update;
                     seen = last;
                 }
@@ -111,7 +113,8 @@ namespace SageFramePacer
             }
             // The game clock continues uninterrupted. Don't publish a CSV
             // sample containing frames from two different frame rates.
-            sample = 0;
+            if (update.Cap != applied.Cap || update.Stats != applied.Stats) sample = 0;
+            if (update.Zoom != applied.Zoom) SetFloat(MaxZoomFactor, update.Zoom);
             applied = update;
         }
 
@@ -119,6 +122,7 @@ namespace SageFramePacer
         {
             data = memory;
             gameClock = clientClock;
+            SetFloat(MaxZoomFactor, applied.Zoom);
             Marshal.WriteInt32(data, MeasuredRate, drawRate.Rate);
         }
 
